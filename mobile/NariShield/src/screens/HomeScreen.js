@@ -139,7 +139,7 @@ export default function HomeScreen({ navigation }) {
           title="Police Assistance"
           subtitle="Find nearest police station"
           accent="#FF6D00"
-          onPress={() => soon('Police Assistance')}
+          onPress={() => navigation.navigate('Police')}
         />
         <DashCard
           icon="📋"

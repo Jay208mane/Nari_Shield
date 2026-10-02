@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, StatusBar,
-  ActivityIndicator, Linking, ScrollView, Alert,
+  ActivityIndicator, Linking, ScrollView, Share, Platform,
 } from 'react-native';
 import * as Location from 'expo-location';
 
@@ -12,9 +12,8 @@ const C = {
 };
 
 export default function LocationScreen({ navigation }) {
-  const [status, setStatus] = useState('idle'); // idle | loading | granted | denied | error
+  const [status, setStatus] = useState('idle');
   const [coords, setCoords] = useState(null);
-  const [address, setAddress] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => { fetchLocation(); }, []);
@@ -22,66 +21,70 @@ export default function LocationScreen({ navigation }) {
   const fetchLocation = async () => {
     setStatus('loading');
     setErrorMsg('');
-    setAddress(null);
+    setCoords(null);
 
     try {
       const { status: perm } = await Location.requestForegroundPermissionsAsync();
       if (perm !== 'granted') {
         setStatus('denied');
-        setErrorMsg('Location permission was denied. Please enable it in your phone settings.');
+        setErrorMsg('Location permission denied. Enable it in your phone Settings → Apps → Expo Go → Permissions → Location.');
         return;
       }
 
+      // Use Balanced accuracy first for speed; user can refresh for High accuracy
       const loc = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.High,
+        accuracy: Location.Accuracy.Balanced,
       });
+
+      console.log('[LocationScreen] Got coords:', loc.coords.latitude, loc.coords.longitude);
       setCoords(loc.coords);
       setStatus('granted');
-
-      // Reverse geocode for a human-readable address
-      try {
-        const [place] = await Location.reverseGeocodeAsync({
-          latitude: loc.coords.latitude,
-          longitude: loc.coords.longitude,
-        });
-        if (place) {
-          setAddress(
-            [place.street, place.district, place.city, place.region, place.country]
-              .filter(Boolean)
-              .join(', ')
-          );
-        }
-      } catch {
-        // Address lookup failed — coords still available
-      }
     } catch (err) {
+      console.log('[LocationScreen] Error:', err.message);
       setStatus('error');
-      setErrorMsg(err.message || 'Could not retrieve location. Make sure GPS is enabled.');
+      setErrorMsg(
+        err.message?.includes('Location provider is unavailable')
+          ? 'GPS is disabled on your phone. Enable Location Services in Settings.'
+          : err.message || 'Could not retrieve location. Make sure GPS is enabled.'
+      );
     }
   };
 
   const openInMaps = () => {
     if (!coords) return;
-    const url = `https://www.google.com/maps?q=${coords.latitude},${coords.longitude}`;
+    const url = Platform.OS === 'ios'
+      ? `maps://?q=My+Location&ll=${coords.latitude},${coords.longitude}`
+      : `https://www.google.com/maps?q=${coords.latitude},${coords.longitude}`;
     Linking.openURL(url).catch(() =>
-      Alert.alert('Error', 'Could not open maps app.')
+      Linking.openURL(`https://www.google.com/maps?q=${coords.latitude},${coords.longitude}`)
     );
   };
 
-  const shareCoords = () => {
+  const shareLocation = async () => {
     if (!coords) return;
-    Alert.alert(
-      'Share Location',
-      `Your current coordinates:\n\nLat: ${coords.latitude.toFixed(6)}\nLon: ${coords.longitude.toFixed(6)}\n\nFull location sharing coming in Day 8 (Socket.IO live tracking).`
-    );
+    const mapsUrl = `https://www.google.com/maps?q=${coords.latitude},${coords.longitude}`;
+    const message = `📍 My current location:\nLat: ${coords.latitude.toFixed(6)}, Lon: ${coords.longitude.toFixed(6)}\n\nView on map: ${mapsUrl}`;
+
+    try {
+      const result = await Share.share({
+        message,
+        title: 'My Location — NARI-SHIELD',
+      });
+      if (result.action === Share.dismissedAction) {
+        console.log('[LocationScreen] Share dismissed');
+      }
+    } catch (err) {
+      console.log('[LocationScreen] Share failed:', err.message);
+    }
   };
 
   const renderContent = () => {
-    if (status === 'loading') {
+    if (status === 'loading' || status === 'idle') {
       return (
         <View style={styles.centerBox}>
           <ActivityIndicator size="large" color={C.accent} />
           <Text style={styles.loadingText}>Getting your location…</Text>
+          <Text style={styles.loadingHint}>Make sure location is enabled on your phone</Text>
         </View>
       );
     }
@@ -89,16 +92,22 @@ export default function LocationScreen({ navigation }) {
     if (status === 'denied' || status === 'error') {
       return (
         <View style={styles.errorBox}>
-          <Text style={styles.errorIcon}>📵</Text>
-          <Text style={styles.errorTitle}>Location Unavailable</Text>
+          <Text style={styles.errorIcon}>{status === 'denied' ? '🔒' : '📵'}</Text>
+          <Text style={styles.errorTitle}>
+            {status === 'denied' ? 'Permission Denied' : 'Location Unavailable'}
+          </Text>
           <Text style={styles.errorMsg}>{errorMsg}</Text>
+
+          <Text style={styles.helpTitle}>How to fix on Android:</Text>
+          <Text style={styles.helpStep}>1. Go to phone Settings</Text>
+          <Text style={styles.helpStep}>2. Apps → Expo Go → Permissions</Text>
+          <Text style={styles.helpStep}>3. Location → Allow only while using the app</Text>
+          <Text style={styles.helpStep}>4. Come back and tap Retry</Text>
+
           <TouchableOpacity style={styles.retryBtn} onPress={fetchLocation}>
-            <Text style={styles.retryText}>Try Again</Text>
+            <Text style={styles.retryText}>Retry</Text>
           </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.settingsBtn}
-            onPress={() => Linking.openSettings()}
-          >
+          <TouchableOpacity style={styles.settingsBtn} onPress={() => Linking.openSettings()}>
             <Text style={styles.settingsText}>Open Phone Settings</Text>
           </TouchableOpacity>
         </View>
@@ -108,9 +117,9 @@ export default function LocationScreen({ navigation }) {
     if (status === 'granted' && coords) {
       return (
         <>
+          {/* Coordinates card */}
           <View style={styles.coordCard}>
             <Text style={styles.coordLabel}>📍 Current Location</Text>
-            {address ? <Text style={styles.address}>{address}</Text> : null}
             <View style={styles.coordRow}>
               <View style={styles.coordItem}>
                 <Text style={styles.coordKey}>Latitude</Text>
@@ -123,21 +132,26 @@ export default function LocationScreen({ navigation }) {
               </View>
             </View>
             {coords.accuracy != null && (
-              <Text style={styles.accuracy}>Accuracy: ±{Math.round(coords.accuracy)}m</Text>
+              <Text style={styles.accuracy}>
+                Accuracy: ±{Math.round(coords.accuracy)}m
+                {coords.accuracy > 100 ? ' (low — try outdoors)' : ''}
+              </Text>
             )}
           </View>
 
+          {/* Actions */}
           <TouchableOpacity style={styles.mapsBtn} onPress={openInMaps}>
             <Text style={styles.mapsBtnText}>🗺️  Open in Google Maps</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity style={styles.shareBtn} onPress={shareCoords}>
-            <Text style={styles.shareBtnText}>📡  Share My Location</Text>
+          <TouchableOpacity style={styles.shareBtn} onPress={shareLocation}>
+            <Text style={styles.shareBtnText}>📤  Share My Location</Text>
           </TouchableOpacity>
 
           <View style={styles.noteBox}>
             <Text style={styles.noteText}>
-              ℹ️  Live location sharing with emergency contacts will be available in Day 8 (Socket.IO real-time tracking).
+              ℹ️  This shares your one-time current location.{'\n'}
+              Live real-time location tracking will be added in Day 8 (Socket.IO).
             </Text>
           </View>
         </>
@@ -150,8 +164,6 @@ export default function LocationScreen({ navigation }) {
   return (
     <View style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor={C.bg} />
-
-      {/* Header */}
       <View style={styles.header}>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backBtn}>
           <Text style={styles.backText}>← Back</Text>
@@ -161,10 +173,7 @@ export default function LocationScreen({ navigation }) {
           <Text style={styles.refreshText}>Refresh</Text>
         </TouchableOpacity>
       </View>
-
-      <ScrollView contentContainerStyle={styles.scroll}>
-        {renderContent()}
-      </ScrollView>
+      <ScrollView contentContainerStyle={styles.scroll}>{renderContent()}</ScrollView>
     </View>
   );
 }
@@ -180,17 +189,19 @@ const styles = StyleSheet.create({
   scroll: { padding: 20, paddingBottom: 40 },
   centerBox: { alignItems: 'center', paddingTop: 60 },
   loadingText: { color: C.muted, marginTop: 16, fontSize: 14 },
+  loadingHint: { color: C.border, marginTop: 8, fontSize: 12, textAlign: 'center' },
   errorBox: { alignItems: 'center', paddingTop: 40 },
   errorIcon: { fontSize: 52, marginBottom: 12 },
   errorTitle: { fontSize: 18, fontWeight: 'bold', color: C.error, marginBottom: 10 },
-  errorMsg: { fontSize: 13, color: C.muted, textAlign: 'center', lineHeight: 20, marginBottom: 24 },
-  retryBtn: { backgroundColor: C.accent, borderRadius: 10, paddingVertical: 12, paddingHorizontal: 32, marginBottom: 12 },
+  errorMsg: { fontSize: 13, color: C.muted, textAlign: 'center', lineHeight: 20, marginBottom: 20 },
+  helpTitle: { color: C.warning, fontWeight: '600', fontSize: 13, marginBottom: 6, alignSelf: 'flex-start' },
+  helpStep: { color: C.muted, fontSize: 13, marginBottom: 3, alignSelf: 'flex-start' },
+  retryBtn: { backgroundColor: C.accent, borderRadius: 10, paddingVertical: 12, paddingHorizontal: 32, marginTop: 20, marginBottom: 12 },
   retryText: { color: '#000', fontWeight: 'bold', fontSize: 14 },
   settingsBtn: { borderWidth: 1, borderColor: C.border, borderRadius: 10, paddingVertical: 10, paddingHorizontal: 24 },
   settingsText: { color: C.muted, fontSize: 13 },
   coordCard: { backgroundColor: C.card, borderRadius: 14, padding: 20, marginBottom: 14, borderWidth: 1, borderColor: C.border },
-  coordLabel: { fontSize: 13, color: C.accent, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 6 },
-  address: { fontSize: 14, color: C.text, marginBottom: 14, lineHeight: 20 },
+  coordLabel: { fontSize: 13, color: C.accent, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 14 },
   coordRow: { flexDirection: 'row', alignItems: 'center' },
   coordItem: { flex: 1, alignItems: 'center' },
   coordKey: { fontSize: 11, color: C.muted, textTransform: 'uppercase', marginBottom: 4 },

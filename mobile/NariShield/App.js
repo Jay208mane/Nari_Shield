@@ -13,6 +13,7 @@ import SOSScreen from './src/screens/SOSScreen';
 import SOSHistoryScreen from './src/screens/SOSHistoryScreen';
 import LocationScreen from './src/screens/LocationScreen';
 import ContactsScreen from './src/screens/ContactsScreen';
+import PoliceScreen from './src/screens/PoliceScreen';
 
 const Stack = createNativeStackNavigator();
 
@@ -34,6 +35,7 @@ function AppStack() {
       <Stack.Screen name="SOSHistory" component={SOSHistoryScreen} />
       <Stack.Screen name="Location" component={LocationScreen} />
       <Stack.Screen name="Contacts" component={ContactsScreen} />
+      <Stack.Screen name="Police" component={PoliceScreen} />
     </Stack.Navigator>
   );
 }

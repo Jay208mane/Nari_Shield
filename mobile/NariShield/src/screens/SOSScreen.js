@@ -11,13 +11,17 @@ const COUNTDOWN = 5;
 
 export default function SOSScreen({ navigation }) {
   const { user } = useAuth();
-  const [phase, setPhase] = useState('confirm'); // confirm | countdown | submitting | success | error
+  const [phase, setPhase] = useState('confirm');
   const [seconds, setSeconds] = useState(COUNTDOWN);
-  const [location, setLocation] = useState(null);
+  const [locationDisplay, setLocationDisplay] = useState(null); // for UI only
   const [result, setResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const timerRef = useRef(null);
+
+  // Use a ref to hold location coords — this is always current inside async callbacks
+  // (React state updates are batched and may not be available inside timer closures)
+  const locationRef = useRef(null);
 
   // Pulse animation during countdown
   useEffect(() => {
@@ -34,27 +38,36 @@ export default function SOSScreen({ navigation }) {
     }
   }, [phase]);
 
-  // Fetch location when countdown starts
+  // Fetch location when countdown starts — store in both ref and state
   useEffect(() => {
     if (phase === 'countdown') {
+      locationRef.current = null; // reset
       Location.getForegroundPermissionsAsync().then(({ status }) => {
         if (status === 'granted') {
           Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })
-            .then((loc) => setLocation(loc.coords))
-            .catch(() => {});
+            .then((loc) => {
+              locationRef.current = loc.coords;     // ref update — always current
+              setLocationDisplay(loc.coords);        // state update — for UI
+            })
+            .catch((err) => {
+              console.log('[SOS] Location fetch failed:', err.message);
+            });
+        } else {
+          console.log('[SOS] Location permission not granted');
         }
       });
     }
   }, [phase]);
 
-  // Countdown timer
+  // Countdown timer — reads from ref, not state
   useEffect(() => {
     if (phase === 'countdown') {
       timerRef.current = setInterval(() => {
         setSeconds((s) => {
           if (s <= 1) {
             clearInterval(timerRef.current);
-            submitSOS();
+            // Read from ref here — guaranteed to have latest coords
+            submitSOS(locationRef.current);
             return 0;
           }
           return s - 1;
@@ -64,15 +77,16 @@ export default function SOSScreen({ navigation }) {
     return () => clearInterval(timerRef.current);
   }, [phase]);
 
-  const submitSOS = async () => {
+  const submitSOS = async (coords) => {
     setPhase('submitting');
     try {
       const body = {};
-      if (location) {
-        body.latitude = location.latitude;
-        body.longitude = location.longitude;
-        if (location.accuracy != null) body.accuracy = location.accuracy;
+      if (coords) {
+        body.latitude = coords.latitude;
+        body.longitude = coords.longitude;
+        if (coords.accuracy != null) body.accuracy = coords.accuracy;
       }
+      console.log('[SOS] Submitting with coords:', coords ? `${coords.latitude}, ${coords.longitude}` : 'none');
       const res = await api.post('/api/sos', body);
       setResult(res.data);
       setPhase('success');
@@ -90,6 +104,8 @@ export default function SOSScreen({ navigation }) {
 
   const handleConfirm = () => {
     setSeconds(COUNTDOWN);
+    locationRef.current = null;
+    setLocationDisplay(null);
     setPhase('countdown');
   };
 
@@ -102,8 +118,8 @@ export default function SOSScreen({ navigation }) {
           <Text style={s.warningIcon}>⚠️</Text>
           <Text style={s.title}>Send SOS Alert?</Text>
           <Text style={s.desc}>
-            This will record an emergency event and notify your trusted contacts.
-            {'\n\n'}Use only in a real emergency.
+            This will record an emergency event and notify your trusted contacts.{'\n\n'}
+            Use only in a real emergency.
           </Text>
           <Text style={s.userInfo}>👤 {user?.name || 'User'}</Text>
           <TouchableOpacity style={s.confirmBtn} onPress={handleConfirm}>
@@ -128,9 +144,9 @@ export default function SOSScreen({ navigation }) {
             <Text style={s.countNum}>{seconds}</Text>
           </Animated.View>
           <Text style={s.countSub}>
-            {location
-              ? `📍 ${location.latitude.toFixed(5)}, ${location.longitude.toFixed(5)}`
-              : '📍 Acquiring location…'}
+            {locationDisplay
+              ? `📍 ${locationDisplay.latitude.toFixed(5)}, ${locationDisplay.longitude.toFixed(5)}`
+              : '📍 Acquiring GPS location…'}
           </Text>
           <TouchableOpacity style={s.cancelBtn} onPress={handleCancel}>
             <Text style={s.cancelBtnText}>✕  Cancel — I'm Safe</Text>
@@ -156,6 +172,7 @@ export default function SOSScreen({ navigation }) {
   // ── SUCCESS ───────────────────────────────────────────────────────────────
   if (phase === 'success') {
     const notified = result?.event?.notificationStatus || [];
+    const locAvail = result?.event?.locationAvailable;
     return (
       <View style={s.container}>
         <StatusBar barStyle="light-content" backgroundColor="#0D0000" />
@@ -164,9 +181,7 @@ export default function SOSScreen({ navigation }) {
           <Text style={s.successTitle}>SOS Sent</Text>
           <Text style={s.successSub}>
             Emergency event recorded.{'\n'}
-            {result?.event?.locationAvailable
-              ? '📍 Location attached.'
-              : '📵 Location not available.'}
+            {locAvail ? '📍 Your GPS location was attached.' : '📵 Location was not available at time of SOS.'}
           </Text>
 
           {notified.length > 0 ? (
@@ -181,15 +196,15 @@ export default function SOSScreen({ navigation }) {
             </View>
           ) : (
             <View style={s.notifBox}>
-              <Text style={s.notifTitle}>No emergency contacts added yet.</Text>
-              <Text style={s.notifRow}>Add contacts in the dashboard to receive alerts.</Text>
+              <Text style={s.notifTitle}>No emergency contacts added yet</Text>
+              <Text style={s.notifRow}>Add trusted contacts from the dashboard.</Text>
             </View>
           )}
 
           <View style={s.helpBox}>
             <Text style={s.helpText}>
-              If you are in immediate danger, also call:{'\n'}
-              <Text style={s.helpEmergency}>Police: 100  |  Women Helpline: 1091</Text>
+              If in immediate danger, also call:{'\n'}
+              <Text style={s.helpEmergency}>Emergency: 112  |  Women Helpline: 1091</Text>
             </Text>
           </View>
 
@@ -215,7 +230,7 @@ export default function SOSScreen({ navigation }) {
         <View style={s.helpBox}>
           <Text style={s.helpText}>
             Call emergency services directly:{'\n'}
-            <Text style={s.helpEmergency}>Police: 100  |  Women Helpline: 1091</Text>
+            <Text style={s.helpEmergency}>Emergency: 112  |  Women Helpline: 1091</Text>
           </Text>
         </View>
         <TouchableOpacity style={s.confirmBtn} onPress={() => { setPhase('confirm'); setSeconds(COUNTDOWN); }}>
