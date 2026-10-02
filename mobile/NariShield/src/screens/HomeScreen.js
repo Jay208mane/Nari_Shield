@@ -145,7 +145,7 @@ export default function HomeScreen({ navigation }) {
           icon="📋"
           title="Emergency History"
           subtitle="View past SOS incidents"
-          onPress={() => soon('Emergency History')}
+          onPress={() => navigation.navigate('SOSHistory')}
         />
 
         {/* Profile section */}
