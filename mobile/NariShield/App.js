@@ -9,10 +9,11 @@ import WelcomeScreen from './src/screens/WelcomeScreen';
 import LoginScreen from './src/screens/LoginScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
 import HomeScreen from './src/screens/HomeScreen';
+import SOSScreen from './src/screens/SOSScreen';
 
 const Stack = createNativeStackNavigator();
 
-// Logged-out flow: Welcome → Login / Register
+// Logged-out flow
 function AuthStack() {
   return (
     <Stack.Navigator screenOptions={{ headerShown: false }} initialRouteName="Welcome">
@@ -28,11 +29,11 @@ function AppStack() {
   return (
     <Stack.Navigator screenOptions={{ headerShown: false }}>
       <Stack.Screen name="Home" component={HomeScreen} />
+      <Stack.Screen name="SOS" component={SOSScreen} />
     </Stack.Navigator>
   );
 }
 
-// Decides which stack to show
 function RootNavigator() {
   const { user, loading } = useAuth();
   if (loading) return <SplashScreen />;

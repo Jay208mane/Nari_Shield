@@ -8,63 +8,55 @@ import { useAuth } from '../context/AuthContext';
 
 export default function RegisterScreen({ navigation }) {
   const { register } = useAuth();
-  const [form, setForm] = useState({ name: '', email: '', phone: '', password: '', confirm: '' });
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
   const [errors, setErrors] = useState({});
   const [loading, setLoading] = useState(false);
+  const [apiError, setApiError] = useState('');
 
-  const set = (field) => (value) => {
-    setForm((f) => ({ ...f, [field]: value }));
-    setErrors((e) => ({ ...e, [field]: null }));
-  };
+  const clearError = (field) => setErrors((e) => ({ ...e, [field]: null }));
 
   const validate = () => {
     const e = {};
-    if (!form.name.trim()) e.name = 'Full name is required';
-    if (!form.email.trim()) e.email = 'Email is required';
-    else if (!/^\S+@\S+\.\S+$/.test(form.email)) e.email = 'Enter a valid email';
-    if (!form.phone.trim()) e.phone = 'Phone number is required';
-    else if (!/^\+?[0-9]{10,15}$/.test(form.phone)) e.phone = 'Enter a valid phone number';
-    if (!form.password) e.password = 'Password is required';
-    else if (form.password.length < 6) e.password = 'Minimum 6 characters';
-    if (!form.confirm) e.confirm = 'Please confirm your password';
-    else if (form.confirm !== form.password) e.confirm = 'Passwords do not match';
+    if (!name.trim()) e.name = 'Full name is required';
+    if (!email.trim()) e.email = 'Email is required';
+    else if (!/^\S+@\S+\.\S+$/.test(email)) e.email = 'Enter a valid email';
+    if (!phone.trim()) e.phone = 'Phone number is required';
+    else if (!/^\+?[0-9]{10,15}$/.test(phone.trim())) e.phone = 'Enter a valid phone number';
+    if (!password) e.password = 'Password is required';
+    else if (password.length < 6) e.password = 'Minimum 6 characters';
+    if (!confirm) e.confirm = 'Please confirm your password';
+    else if (confirm !== password) e.confirm = 'Passwords do not match';
     setErrors(e);
     return Object.keys(e).length === 0;
   };
 
   const handleRegister = async () => {
     if (!validate()) return;
+    setApiError('');
     setLoading(true);
     try {
-      await register(form.name.trim(), form.email.trim().toLowerCase(), form.phone.trim(), form.password);
+      await register(name.trim(), email.trim().toLowerCase(), phone.trim(), password);
+      // If register() resolves without throwing, AuthContext sets user → RootNavigator shows HomeScreen
     } catch (error) {
-      const message = error.response?.data?.message || 'Registration failed. Please try again.';
-      Alert.alert('Registration Failed', message);
+      console.log('Register error:', JSON.stringify(error?.response?.data || error?.message));
+      const message = error.response?.data?.message
+        || error.message
+        || 'Registration failed. Make sure the backend is running.';
+      setApiError(message);
     } finally {
       setLoading(false);
     }
   };
 
-  const Field = ({ label, field, placeholder, keyboard, secure, capitalize }) => (
-    <>
-      <Text style={styles.label}>{label}</Text>
-      <TextInput
-        style={[styles.input, errors[field] && styles.inputError]}
-        placeholder={placeholder}
-        placeholderTextColor="#4A5080"
-        value={form[field]}
-        onChangeText={set(field)}
-        keyboardType={keyboard || 'default'}
-        secureTextEntry={!!secure}
-        autoCapitalize={capitalize || 'none'}
-        autoCorrect={false}
-      />
-      {errors[field] ? <Text style={styles.errorText}>{errors[field]}</Text> : null}
-    </>
-  );
-
   return (
-    <KeyboardAvoidingView style={{ flex: 1, backgroundColor: '#0A0F2C' }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+    <KeyboardAvoidingView
+      style={{ flex: 1, backgroundColor: '#0A0F2C' }}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+    >
       <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
         <StatusBar barStyle="light-content" backgroundColor="#0A0F2C" />
 
@@ -75,13 +67,79 @@ export default function RegisterScreen({ navigation }) {
         </View>
 
         <View style={styles.form}>
-          <Field label="Full Name" field="name" placeholder="Enter your full name" capitalize="words" />
-          <Field label="Email Address" field="email" placeholder="Enter your email" keyboard="email-address" />
-          <Field label="Phone Number" field="phone" placeholder="e.g. 9876543210" keyboard="phone-pad" />
-          <Field label="Password" field="password" placeholder="Minimum 6 characters" secure />
-          <Field label="Confirm Password" field="confirm" placeholder="Re-enter your password" secure />
 
-          <TouchableOpacity style={[styles.button, loading && styles.buttonDisabled]} onPress={handleRegister} disabled={loading}>
+          <Text style={styles.label}>Full Name</Text>
+          <TextInput
+            style={[styles.input, errors.name && styles.inputError]}
+            placeholder="Enter your full name"
+            placeholderTextColor="#4A5080"
+            value={name}
+            onChangeText={(v) => { setName(v); clearError('name'); }}
+            autoCapitalize="words"
+            autoCorrect={false}
+          />
+          {errors.name ? <Text style={styles.errorText}>{errors.name}</Text> : null}
+
+          <Text style={styles.label}>Email Address</Text>
+          <TextInput
+            style={[styles.input, errors.email && styles.inputError]}
+            placeholder="Enter your email"
+            placeholderTextColor="#4A5080"
+            value={email}
+            onChangeText={(v) => { setEmail(v); clearError('email'); }}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          {errors.email ? <Text style={styles.errorText}>{errors.email}</Text> : null}
+
+          <Text style={styles.label}>Phone Number</Text>
+          <TextInput
+            style={[styles.input, errors.phone && styles.inputError]}
+            placeholder="e.g. 9876543210"
+            placeholderTextColor="#4A5080"
+            value={phone}
+            onChangeText={(v) => { setPhone(v); clearError('phone'); }}
+            keyboardType="phone-pad"
+          />
+          {errors.phone ? <Text style={styles.errorText}>{errors.phone}</Text> : null}
+
+          <Text style={styles.label}>Password</Text>
+          <TextInput
+            style={[styles.input, errors.password && styles.inputError]}
+            placeholder="Minimum 6 characters"
+            placeholderTextColor="#4A5080"
+            value={password}
+            onChangeText={(v) => { setPassword(v); clearError('password'); }}
+            secureTextEntry
+            autoCapitalize="none"
+          />
+          {errors.password ? <Text style={styles.errorText}>{errors.password}</Text> : null}
+
+          <Text style={styles.label}>Confirm Password</Text>
+          <TextInput
+            style={[styles.input, errors.confirm && styles.inputError]}
+            placeholder="Re-enter your password"
+            placeholderTextColor="#4A5080"
+            value={confirm}
+            onChangeText={(v) => { setConfirm(v); clearError('confirm'); }}
+            secureTextEntry
+            autoCapitalize="none"
+          />
+          {errors.confirm ? <Text style={styles.errorText}>{errors.confirm}</Text> : null}
+
+          {/* API / network error banner */}
+          {apiError ? (
+            <View style={styles.apiBanner}>
+              <Text style={styles.apiBannerText}>⚠️ {apiError}</Text>
+            </View>
+          ) : null}
+
+          <TouchableOpacity
+            style={[styles.button, loading && styles.buttonDisabled]}
+            onPress={handleRegister}
+            disabled={loading}
+          >
             {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Create Account</Text>}
           </TouchableOpacity>
 
@@ -95,6 +153,7 @@ export default function RegisterScreen({ navigation }) {
           <TouchableOpacity style={styles.backBtn} onPress={() => navigation.navigate('Welcome')}>
             <Text style={styles.backText}>← Back to Welcome</Text>
           </TouchableOpacity>
+
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
@@ -109,7 +168,7 @@ const styles = StyleSheet.create({
   subtitle: { fontSize: 13, color: '#8890C0' },
   form: { flex: 1, padding: 24, paddingTop: 24 },
   label: { fontSize: 12, fontWeight: '600', color: '#8890C0', marginBottom: 5, textTransform: 'uppercase', letterSpacing: 0.5 },
-  input: { backgroundColor: '#111633', borderWidth: 1.5, borderColor: '#1E2456', borderRadius: 10, paddingHorizontal: 16, paddingVertical: 12, fontSize: 15, color: '#FFFFFF', marginBottom: 4 },
+  input: { backgroundColor: '#111633', borderWidth: 1.5, borderColor: '#1E2456', borderRadius: 10, paddingHorizontal: 16, paddingVertical: 13, fontSize: 15, color: '#FFFFFF', marginBottom: 4 },
   inputError: { borderColor: '#E91E8C' },
   errorText: { fontSize: 12, color: '#E91E8C', marginBottom: 8 },
   button: { backgroundColor: '#E91E8C', borderRadius: 10, paddingVertical: 15, alignItems: 'center', marginTop: 12 },
@@ -120,4 +179,6 @@ const styles = StyleSheet.create({
   linkAccent: { color: '#E91E8C', fontSize: 14, fontWeight: 'bold' },
   backBtn: { alignItems: 'center', marginTop: 12 },
   backText: { color: '#4A5080', fontSize: 13 },
+  apiBanner: { backgroundColor: '#2A0A1A', borderWidth: 1, borderColor: '#E91E8C', borderRadius: 8, padding: 12, marginBottom: 8 },
+  apiBannerText: { color: '#E91E8C', fontSize: 13, textAlign: 'center' },
 });

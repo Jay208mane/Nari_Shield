@@ -3,7 +3,6 @@ import { storage } from '../utils/storage';
 import api from '../config/api';
 
 const AuthContext = createContext();
-
 const TOKEN_KEY = 'nari_shield_token';
 
 export const AuthProvider = ({ children }) => {
@@ -25,8 +24,8 @@ export const AuthProvider = ({ children }) => {
           }
         }
       } catch (error) {
-        // Token invalid or expired — clear it
-        await storage.deleteItem(TOKEN_KEY);
+        // Token expired or backend unreachable — clear and show login
+        try { await storage.deleteItem(TOKEN_KEY); } catch (_) {}
         delete api.defaults.headers.common['Authorization'];
       } finally {
         setLoading(false);
@@ -38,16 +37,20 @@ export const AuthProvider = ({ children }) => {
   // ── Register ──────────────────────────────────────────────────────────────
   const register = async (name, email, phone, password) => {
     const response = await api.post('/api/auth/register', {
-      name,
-      email,
-      phone,
-      password,
+      name, email, phone, password,
     });
     const { token: newToken, user: newUser } = response.data;
-    await storage.setItem(TOKEN_KEY, newToken);
+
+    // Set state FIRST so navigation triggers immediately
     api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
     setToken(newToken);
-    setUser(newUser);
+    setUser(newUser); // ← this triggers RootNavigator to show HomeScreen
+
+    // Save token in background — don't block navigation on this
+    storage.setItem(TOKEN_KEY, newToken).catch((e) =>
+      console.warn('Token storage failed:', e)
+    );
+
     return response.data;
   };
 
@@ -55,19 +58,26 @@ export const AuthProvider = ({ children }) => {
   const login = async (email, password) => {
     const response = await api.post('/api/auth/login', { email, password });
     const { token: newToken, user: newUser } = response.data;
-    await storage.setItem(TOKEN_KEY, newToken);
+
+    // Set state FIRST so navigation triggers immediately
     api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
     setToken(newToken);
-    setUser(newUser);
+    setUser(newUser); // ← this triggers RootNavigator to show HomeScreen
+
+    // Save token in background
+    storage.setItem(TOKEN_KEY, newToken).catch((e) =>
+      console.warn('Token storage failed:', e)
+    );
+
     return response.data;
   };
 
   // ── Logout ────────────────────────────────────────────────────────────────
   const logout = async () => {
-    await storage.deleteItem(TOKEN_KEY);
-    delete api.defaults.headers.common['Authorization'];
-    setToken(null);
     setUser(null);
+    setToken(null);
+    delete api.defaults.headers.common['Authorization'];
+    try { await storage.deleteItem(TOKEN_KEY); } catch (_) {}
   };
 
   return (
