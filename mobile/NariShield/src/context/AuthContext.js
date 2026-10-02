@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import * as SecureStore from 'expo-secure-store';
+import { storage } from '../utils/storage';
 import api from '../config/api';
 
 const AuthContext = createContext();
@@ -9,15 +9,14 @@ const TOKEN_KEY = 'nari_shield_token';
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(null);
-  const [loading, setLoading] = useState(true); // true while restoring session
+  const [loading, setLoading] = useState(true);
 
   // ── Restore session on app start ──────────────────────────────────────────
   useEffect(() => {
     const restoreSession = async () => {
       try {
-        const savedToken = await SecureStore.getItemAsync(TOKEN_KEY);
+        const savedToken = await storage.getItem(TOKEN_KEY);
         if (savedToken) {
-          // Attach token to all future requests
           api.defaults.headers.common['Authorization'] = `Bearer ${savedToken}`;
           const response = await api.get('/api/auth/me');
           if (response.data.success) {
@@ -27,7 +26,7 @@ export const AuthProvider = ({ children }) => {
         }
       } catch (error) {
         // Token invalid or expired — clear it
-        await SecureStore.deleteItemAsync(TOKEN_KEY);
+        await storage.deleteItem(TOKEN_KEY);
         delete api.defaults.headers.common['Authorization'];
       } finally {
         setLoading(false);
@@ -45,7 +44,7 @@ export const AuthProvider = ({ children }) => {
       password,
     });
     const { token: newToken, user: newUser } = response.data;
-    await SecureStore.setItemAsync(TOKEN_KEY, newToken);
+    await storage.setItem(TOKEN_KEY, newToken);
     api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
     setToken(newToken);
     setUser(newUser);
@@ -56,7 +55,7 @@ export const AuthProvider = ({ children }) => {
   const login = async (email, password) => {
     const response = await api.post('/api/auth/login', { email, password });
     const { token: newToken, user: newUser } = response.data;
-    await SecureStore.setItemAsync(TOKEN_KEY, newToken);
+    await storage.setItem(TOKEN_KEY, newToken);
     api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
     setToken(newToken);
     setUser(newUser);
@@ -65,7 +64,7 @@ export const AuthProvider = ({ children }) => {
 
   // ── Logout ────────────────────────────────────────────────────────────────
   const logout = async () => {
-    await SecureStore.deleteItemAsync(TOKEN_KEY);
+    await storage.deleteItem(TOKEN_KEY);
     delete api.defaults.headers.common['Authorization'];
     setToken(null);
     setUser(null);
@@ -78,7 +77,6 @@ export const AuthProvider = ({ children }) => {
   );
 };
 
-// Custom hook for easy access
 export const useAuth = () => {
   const context = useContext(AuthContext);
   if (!context) throw new Error('useAuth must be used inside AuthProvider');

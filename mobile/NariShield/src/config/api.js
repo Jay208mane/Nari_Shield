@@ -1,17 +1,26 @@
+import { Platform } from 'react-native';
 import axios from 'axios';
 
-// When testing on a physical phone via Expo Go, use your computer's local network IP
-// (not localhost — your phone can't reach your PC's localhost).
-// Example: http://192.168.1.5:5000
-// When using an Android emulator, use: http://10.0.2.2:5000
-//
-// Replace the IP below with YOUR computer's local network IP.
-// To find it on Windows: run `ipconfig` in terminal → look for IPv4 Address
+/**
+ * Base URL selection by runtime:
+ *  - Web browser (expo start --web): backend is on the same machine → localhost
+ *  - Android emulator:               host machine is reachable at 10.0.2.2
+ *  - Physical phone (Expo Go):       use your PC's LAN IP (found via `ipconfig`)
+ *
+ * Change PHYSICAL_DEVICE_IP to your PC's IPv4 address when testing on a phone.
+ */
+const PHYSICAL_DEVICE_IP = '10.13.70.46'; // ← your PC's LAN IP
 
-const BASE_URL = 'http://192.168.1.100:5000'; // ← Replace with your PC's IP
+const getBaseURL = () => {
+  if (Platform.OS === 'web') {
+    return 'http://localhost:5000';
+  }
+  // For emulator use: return 'http://10.0.2.2:5000';
+  return `http://${PHYSICAL_DEVICE_IP}:5000`;
+};
 
 const api = axios.create({
-  baseURL: BASE_URL,
+  baseURL: getBaseURL(),
   timeout: 10000,
   headers: {
     'Content-Type': 'application/json',
