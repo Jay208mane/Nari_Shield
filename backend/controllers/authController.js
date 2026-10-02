@@ -53,8 +53,27 @@ const register = async (req, res) => {
       const messages = Object.values(error.errors).map((e) => e.message);
       return res.status(400).json({ success: false, message: messages.join(', ') });
     }
-    console.error('Register error:', error);
-    res.status(500).json({ success: false, message: 'Server error during registration.' });
+
+    // Duplicate key error from MongoDB (unique index violation)
+    if (error.code === 11000) {
+      const field = Object.keys(error.keyPattern)[0];
+      return res.status(409).json({
+        success: false,
+        message: `An account with this ${field} already exists.`,
+      });
+    }
+
+    // Log the real error for debugging
+    console.error('Register error name:', error.name);
+    console.error('Register error message:', error.message);
+    console.error('Register error code:', error.code);
+
+    // In development, return the actual error so we can debug
+    const isDev = process.env.NODE_ENV === 'development';
+    res.status(500).json({
+      success: false,
+      message: isDev ? `Server error: ${error.message}` : 'Server error during registration.',
+    });
   }
 };
 

@@ -125,14 +125,14 @@ export default function HomeScreen({ navigation }) {
           title="Emergency Contacts"
           subtitle="Add and manage trusted contacts"
           accent={COLORS.accent}
-          onPress={() => soon('Emergency Contacts')}
+          onPress={() => navigation.navigate('Contacts')}
         />
         <DashCard
           icon="📡"
           title="Share My Location"
-          subtitle={location ? 'Location available — tap to share' : 'Enable GPS to share location'}
+          subtitle={location ? 'Location available — tap to view' : 'Tap to enable GPS'}
           accent="#7C4DFF"
-          onPress={() => soon('Share My Location')}
+          onPress={() => navigation.navigate('Location')}
         />
         <DashCard
           icon="🚔"

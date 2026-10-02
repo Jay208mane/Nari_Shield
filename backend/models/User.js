@@ -1,5 +1,5 @@
 const mongoose = require('mongoose');
-const bcrypt = require('bcrypt');
+const bcrypt = require('bcryptjs');
 
 const userSchema = new mongoose.Schema(
   {
@@ -29,7 +29,7 @@ const userSchema = new mongoose.Schema(
       type: String,
       required: [true, 'Password is required'],
       minlength: [6, 'Password must be at least 6 characters'],
-      select: false, // Never returned in queries by default
+      select: false,
     },
     role: {
       type: String,
@@ -42,23 +42,19 @@ const userSchema = new mongoose.Schema(
     },
   },
   {
-    timestamps: true, // Automatically adds createdAt and updatedAt
+    timestamps: true,
   }
 );
 
-// ── Pre-save Hook: Hash password before saving ───────────────────────────────
-// This runs automatically before every .save() call.
-// We only re-hash if the password field was actually changed.
-userSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) return next();
-
-  const saltRounds = 12;
-  this.password = await bcrypt.hash(this.password, saltRounds);
-  next();
+// ── Pre-save Hook: Hash password ─────────────────────────────────────────────
+// Mongoose 9: async pre-hooks must NOT call next().
+// Mongoose resolves the hook from the returned Promise automatically.
+userSchema.pre('save', async function () {
+  if (!this.isModified('password')) return;
+  this.password = await bcrypt.hash(this.password, 12);
 });
 
-// ── Instance Method: Compare password during login ──────────────────────────
-// Called as: user.comparePassword(candidatePassword)
+// ── Instance Method: Compare password ────────────────────────────────────────
 userSchema.methods.comparePassword = async function (candidatePassword) {
   return bcrypt.compare(candidatePassword, this.password);
 };
