@@ -4,19 +4,20 @@ const express = require('express');
 const cors = require('cors');
 const connectDB = require('./config/db');
 
+// ── Route Imports ────────────────────────────────────────────────────────────
+const authRoutes = require('./routes/authRoutes');
+
 const app = express();
 
-// ── Middleware ──────────────────────────────────────────────────────────────
-app.use(express.json());         // Parse incoming JSON request bodies
-app.use(express.urlencoded({ extended: true })); // Parse URL-encoded bodies
-app.use(cors());                 // Allow cross-origin requests (mobile + admin)
+// ── Middleware ───────────────────────────────────────────────────────────────
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(cors());
 
-// ── Database ────────────────────────────────────────────────────────────────
+// ── Database ─────────────────────────────────────────────────────────────────
 connectDB();
 
-// ── Routes ──────────────────────────────────────────────────────────────────
-
-// Root route — confirms the API is reachable
+// ── Core Routes ──────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
   res.json({
     success: true,
@@ -24,7 +25,6 @@ app.get('/', (req, res) => {
   });
 });
 
-// Health check — used by uptime monitors and deployment checks
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
@@ -33,7 +33,10 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// ── 404 Handler ─────────────────────────────────────────────────────────────
+// ── Feature Routes ───────────────────────────────────────────────────────────
+app.use('/api/auth', authRoutes);
+
+// ── 404 Handler ──────────────────────────────────────────────────────────────
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -41,7 +44,7 @@ app.use((req, res) => {
   });
 });
 
-// ── Global Error Handler ────────────────────────────────────────────────────
+// ── Global Error Handler ─────────────────────────────────────────────────────
 app.use((err, req, res, next) => {
   console.error(err.stack);
   res.status(500).json({
@@ -50,7 +53,7 @@ app.use((err, req, res, next) => {
   });
 });
 
-// ── Start Server ────────────────────────────────────────────────────────────
+// ── Start Server ─────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, () => {
