@@ -29,3 +29,8 @@ venv/
 # IDE
 .vscode/
 .idea/
+
+# Local runtime store (hashed user records only)
+.narishield-data.json
+.narishield-data.json.tmp
+

@@ -1,0 +1,5 @@
+{
+  "name": "NariShield",
+  "description": "Women's personal safety and emergency response platform with one-tap SOS alerts, trusted emergency contacts, live GPS location sharing, nearby police assistance, and incident history.",
+  "requestFramePermissions": ["geolocation"]
+}

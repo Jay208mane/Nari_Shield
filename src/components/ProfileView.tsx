@@ -1,0 +1,342 @@
+import { useState, type FormEvent } from 'react';
+import { LogOut, Volume2, VolumeX, Smartphone } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { getInitials } from '../lib/geo';
+import { ConfirmDialog } from './ui/Modal';
+import type { MotionSensitivity } from '../types';
+
+interface ProfileViewProps {
+  onNotify: (tone: 'success' | 'error' | 'info', text: string) => void;
+}
+
+export function ProfileView({ onNotify }: ProfileViewProps) {
+  const { user, updateProfile, changePassword, logout } = useAuth();
+  const [logoutOpen, setLogoutOpen] = useState(false);
+
+  const [name, setName] = useState(user?.name ?? '');
+  const [phone, setPhone] = useState(user?.phone ?? '');
+  const [countdown, setCountdown] = useState<3 | 5 | 10>(user?.countdownSeconds ?? 5);
+  const [soundAlert, setSoundAlert] = useState(user?.soundAlert ?? true);
+  const [shakeDetect, setShakeDetect] = useState(user?.shakeDetect ?? true);
+  const [dropDetect, setDropDetect] = useState(user?.dropDetect ?? true);
+  const [motionSensitivity, setMotionSensitivity] = useState<MotionSensitivity>(
+    user?.motionSensitivity ?? 'balanced'
+  );
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileErr, setProfileErr] = useState('');
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwErr, setPwErr] = useState('');
+
+  if (!user) return null;
+
+  const handleSaveProfile = async (e: FormEvent) => {
+    e.preventDefault();
+    setProfileErr('');
+    if (name.trim().length < 2) {
+      setProfileErr('Full name must be at least 2 characters.');
+      return;
+    }
+    const cleanPhone = phone.trim().replace(/[\s-]/g, '');
+    if (!/^\+?[0-9]{7,15}$/.test(cleanPhone)) {
+      setProfileErr('Enter a valid phone number (7–15 digits).');
+      return;
+    }
+    setProfileBusy(true);
+    try {
+      await updateProfile({
+        name: name.trim(),
+        phone: cleanPhone,
+        countdownSeconds: countdown,
+        soundAlert,
+        shakeDetect,
+        dropDetect,
+        motionSensitivity,
+      });
+      onNotify('success', 'Profile and safety preferences saved.');
+    } catch (err) {
+      setProfileErr(err instanceof Error ? err.message : 'Failed to save changes.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handlePasswordSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwErr('');
+    if (!currentPassword || !newPassword) {
+      setPwErr('Enter both your current and new password.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      setPwErr('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPwErr('New passwords do not match.');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      await changePassword(currentPassword, newPassword);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      onNotify('success', 'Password updated.');
+    } catch (err) {
+      setPwErr(err instanceof Error ? err.message : 'Could not update password.');
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <p className="text-sm font-medium text-muted">Account &amp; Safety Preferences</p>
+          <h1 className="mt-1 font-display text-3xl font-bold tracking-tight text-ink">
+            Profile &amp; Settings
+          </h1>
+        </div>
+        <button
+          type="button"
+          onClick={() => setLogoutOpen(true)}
+          className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-signal/35 px-4 py-2 text-sm font-semibold text-signal transition-colors hover:bg-signal-soft whitespace-nowrap"
+        >
+          <LogOut className="h-4 w-4" />
+          Sign Out
+        </button>
+      </div>
+
+      {/* User Summary */}
+      <div className="flex items-center gap-4 rounded-2xl border border-line bg-surface p-6">
+        <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-plum-soft font-display text-lg font-bold text-plum">
+          {getInitials(user.name)}
+        </div>
+        <div className="min-w-0">
+          <h2 className="truncate font-display text-xl font-bold text-ink">{user.name}</h2>
+          <p className="truncate text-sm text-muted">
+            {user.email} · Joined {new Date(user.createdAt).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}
+          </p>
+        </div>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        {/* Profile & SOS Settings Form */}
+        <form onSubmit={handleSaveProfile} className="space-y-5 rounded-2xl border border-line bg-surface p-6">
+          <h2 className="font-display text-base font-bold text-ink">Personal details &amp; SOS timer</h2>
+
+          <div>
+            <label htmlFor="profile-name" className="mb-1.5 block text-xs font-semibold text-ink">
+              Full name
+            </label>
+            <input
+              id="profile-name"
+              type="text"
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setProfileErr('');
+              }}
+              className="min-h-[44px] w-full rounded-xl border border-line bg-canvas px-4 text-sm text-ink focus:border-plum focus:bg-surface"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="profile-phone" className="mb-1.5 block text-xs font-semibold text-ink">
+              Phone number
+            </label>
+            <input
+              id="profile-phone"
+              type="tel"
+              value={phone}
+              onChange={(e) => {
+                setPhone(e.target.value);
+                setProfileErr('');
+              }}
+              className="min-h-[44px] w-full rounded-xl border border-line bg-canvas px-4 font-mono text-sm tabular-nums text-ink focus:border-plum focus:bg-surface"
+            />
+          </div>
+
+          <div>
+            <span className="mb-2 block text-xs font-semibold text-ink">SOS countdown duration</span>
+            <div className="grid grid-cols-3 gap-2 rounded-xl bg-subtle p-1">
+              {([3, 5, 10] as const).map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => setCountdown(sec)}
+                  className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                    countdown === sec ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {sec} seconds
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSoundAlert((v) => !v)}
+            className="flex min-h-[50px] w-full items-center justify-between gap-3 rounded-xl border border-line bg-canvas px-4 py-3 text-left transition-colors hover:bg-subtle"
+          >
+            <div className="flex items-center gap-3">
+              {soundAlert ? <Volume2 className="h-4 w-4 text-plum" /> : <VolumeX className="h-4 w-4 text-muted" />}
+              <div>
+                <p className="text-sm font-semibold text-ink">Countdown audio tone</p>
+                <p className="text-xs text-muted">Play a soft beep each second during SOS countdown</p>
+              </div>
+            </div>
+            <span className={`text-xs font-semibold ${soundAlert ? 'text-plum' : 'text-muted'}`}>
+              {soundAlert ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <div className="space-y-2.5 border-t border-line pt-4">
+            <p className="text-xs font-semibold text-ink">Automatic motion triggers (always 5s countdown)</p>
+            <button
+              type="button"
+              onClick={() => setShakeDetect((v) => !v)}
+              className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border border-line bg-canvas px-4 py-2.5 text-left transition-colors hover:bg-subtle"
+            >
+              <div className="flex items-center gap-3">
+                <Smartphone className={`h-4 w-4 ${shakeDetect ? 'text-plum' : 'text-muted'}`} />
+                <div>
+                  <p className="text-sm font-semibold text-ink">Shake to trigger SOS</p>
+                  <p className="text-xs text-muted">Detects rapid repeated shaking</p>
+                </div>
+              </div>
+              <span className={`text-xs font-semibold ${shakeDetect ? 'text-plum' : 'text-muted'}`}>
+                {shakeDetect ? 'On' : 'Off'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDropDetect((v) => !v)}
+              className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border border-line bg-canvas px-4 py-2.5 text-left transition-colors hover:bg-subtle"
+            >
+              <div className="flex items-center gap-3">
+                <Smartphone className={`h-4 w-4 ${dropDetect ? 'text-plum' : 'text-muted'}`} />
+                <div>
+                  <p className="text-sm font-semibold text-ink">Drop / impact to trigger SOS</p>
+                  <p className="text-xs text-muted">Detects free-fall followed by a sudden impact</p>
+                </div>
+              </div>
+              <span className={`text-xs font-semibold ${dropDetect ? 'text-plum' : 'text-muted'}`}>
+                {dropDetect ? 'On' : 'Off'}
+              </span>
+            </button>
+
+            <div className="grid grid-cols-3 gap-2 rounded-xl bg-subtle p-1">
+              {(['low', 'balanced', 'high'] as const).map((level) => (
+                <button
+                  key={level}
+                  type="button"
+                  onClick={() => setMotionSensitivity(level)}
+                  className={`min-h-[36px] rounded-lg text-xs font-semibold capitalize transition-colors ${
+                    motionSensitivity === level ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {level}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {profileErr && <p className="text-xs font-medium text-signal">{profileErr}</p>}
+
+          <button
+            type="submit"
+            disabled={profileBusy}
+            className="min-h-[46px] w-full rounded-xl bg-plum px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-plum-hover disabled:opacity-60"
+          >
+            {profileBusy ? 'Saving...' : 'Save Preferences'}
+          </button>
+        </form>
+
+        {/* Password Change Form */}
+        <form onSubmit={handlePasswordSubmit} className="space-y-5 rounded-2xl border border-line bg-surface p-6">
+          <h2 className="font-display text-base font-bold text-ink">Change password</h2>
+
+          <div>
+            <label htmlFor="pw-current" className="mb-1.5 block text-xs font-semibold text-ink">
+              Current password
+            </label>
+            <input
+              id="pw-current"
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => {
+                setCurrentPassword(e.target.value);
+                setPwErr('');
+              }}
+              className="min-h-[44px] w-full rounded-xl border border-line bg-canvas px-4 text-sm text-ink focus:border-plum focus:bg-surface"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="pw-new" className="mb-1.5 block text-xs font-semibold text-ink">
+              New password
+            </label>
+            <input
+              id="pw-new"
+              type="password"
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => {
+                setNewPassword(e.target.value);
+                setPwErr('');
+              }}
+              placeholder="Minimum 6 characters"
+              className="min-h-[44px] w-full rounded-xl border border-line bg-canvas px-4 text-sm text-ink placeholder:text-muted/60 focus:border-plum focus:bg-surface"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="pw-confirm" className="mb-1.5 block text-xs font-semibold text-ink">
+              Confirm new password
+            </label>
+            <input
+              id="pw-confirm"
+              type="password"
+              autoComplete="new-password"
+              value={confirmPassword}
+              onChange={(e) => {
+                setConfirmPassword(e.target.value);
+                setPwErr('');
+              }}
+              className="min-h-[44px] w-full rounded-xl border border-line bg-canvas px-4 text-sm text-ink focus:border-plum focus:bg-surface"
+            />
+          </div>
+
+          {pwErr && <p className="text-xs font-medium text-signal">{pwErr}</p>}
+
+          <button
+            type="submit"
+            disabled={pwBusy}
+            className="min-h-[46px] w-full rounded-xl border border-line bg-canvas px-5 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60"
+          >
+            {pwBusy ? 'Updating...' : 'Update Password'}
+          </button>
+        </form>
+      </div>
+
+      <ConfirmDialog
+        open={logoutOpen}
+        title="Sign out of NariShield?"
+        description="You will need to sign in again to manage trusted contacts or trigger synced SOS alerts."
+        confirmLabel="Sign Out"
+        tone="danger"
+        onConfirm={logout}
+        onClose={() => setLogoutOpen(false)}
+      />
+    </div>
+  );
+}
