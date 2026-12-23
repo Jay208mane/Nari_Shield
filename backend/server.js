@@ -2,6 +2,7 @@ require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
+const mongoose = require('mongoose');
 const connectDB = require('./config/db');
 
 // ── Route Imports ────────────────────────────────────────────────────────────
@@ -18,8 +19,6 @@ app.use(express.urlencoded({ extended: true }));
 app.use(cors());
 
 // ── Database ─────────────────────────────────────────────────────────────────
-connectDB();
-
 // ── Core Routes ──────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
   res.json({
@@ -29,10 +28,13 @@ app.get('/', (req, res) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({
+  const databaseReady = mongoose.connection.readyState === 1;
+
+  res.status(databaseReady ? 200 : 503).json({
     success: true,
     service: 'NARI-SHIELD Backend',
-    status: 'healthy',
+    status: databaseReady ? 'healthy' : 'unhealthy',
+    database: databaseReady ? 'connected' : 'disconnected',
   });
 });
 
@@ -62,6 +64,17 @@ app.use((err, req, res, next) => {
 // ── Start Server ─────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 5000;
 
-app.listen(PORT, () => {
-  console.log(`NARI-SHIELD server running on port ${PORT}`);
-});
+const startServer = async () => {
+  try {
+    await connectDB();
+
+    app.listen(PORT, () => {
+      console.log(`NARI-SHIELD server running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error(`Server startup aborted: ${error.message}`);
+    process.exitCode = 1;
+  }
+};
+
+startServer();

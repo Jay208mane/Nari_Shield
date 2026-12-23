@@ -126,6 +126,19 @@ const login = async (req, res) => {
     });
   } catch (error) {
     console.error('Login error:', error);
+
+    if (
+      error.name === 'MongooseError' ||
+      error.name === 'MongooseServerSelectionError' ||
+      error.name === 'MongoNetworkError' ||
+      error.name === 'MongoNotConnectedError'
+    ) {
+      return res.status(503).json({
+        success: false,
+        message: 'Database is temporarily unavailable. Please try again shortly.',
+      });
+    }
+
     res.status(500).json({ success: false, message: 'Server error during login.' });
   }
 };
