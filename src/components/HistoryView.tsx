@@ -1,9 +1,9 @@
 import { useState, useMemo } from 'react';
-import { RefreshCw, MapPin, Bell, ExternalLink, History, MessageSquare } from 'lucide-react';
+import { RefreshCw, MapPin, Bell, ExternalLink, History, MessageSquare, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatCoord } from '../lib/geo';
 import { buildSmsHref, buildSosMessage, getEventContactPhones } from '../lib/sms';
-import { Modal } from './ui/Modal';
+import { ConfirmDialog, Modal } from './ui/Modal';
 import type { EmergencyContact, SosEvent, SosStatus } from '../types';
 
 interface HistoryViewProps {
@@ -35,6 +35,10 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
   const [filter, setFilter] = useState<'all' | SosStatus>('all');
   const [target, setTarget] = useState<SosEvent | null>(null);
   const [busy, setBusy] = useState(false);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SosEvent | null>(null);
+  const [deletingOne, setDeletingOne] = useState(false);
 
   const filtered = useMemo(() => {
     if (filter === 'all') return events;
@@ -59,6 +63,40 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
     }
   };
 
+  const clearAllHistory = async () => {
+    setClearingAll(true);
+    try {
+      const res = await apiRequest<{ message?: string }>('/api/sos/history', {
+        method: 'DELETE',
+      });
+      onNotify('success', res.message || 'SOS history cleared.');
+      setClearConfirmOpen(false);
+      setFilter('all');
+      onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to clear SOS history.');
+    } finally {
+      setClearingAll(false);
+    }
+  };
+
+  const deleteSingleEvent = async () => {
+    if (!deleteTarget) return;
+    setDeletingOne(true);
+    try {
+      await apiRequest(`/api/sos/${encodeURIComponent(deleteTarget.id)}`, {
+        method: 'DELETE',
+      });
+      onNotify('success', 'SOS event deleted.');
+      setDeleteTarget(null);
+      onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to delete SOS event.');
+    } finally {
+      setDeletingOne(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
@@ -68,15 +106,28 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
             SOS History
           </h1>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60 whitespace-nowrap"
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {events.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setClearConfirmOpen(true)}
+              disabled={loading || clearingAll}
+              className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-signal/30 bg-signal-soft px-4 py-2 text-sm font-semibold text-signal transition-colors hover:bg-signal hover:text-white disabled:opacity-60 whitespace-nowrap"
+            >
+              <Trash2 className="h-4 w-4" />
+              Clear History
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {events.length > 0 && (
@@ -177,7 +228,12 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
                         <Bell className="h-3.5 w-3.5 shrink-0" />
                         {(() => {
                           const realSent = event.notificationAttempts.filter(
-                            (a) => (a.provider === 'telegram' || a.provider === 'twilio') && a.status === 'sent'
+                            (a) =>
+                              (a.provider === 'inapp' ||
+                                a.provider === 'email' ||
+                                a.provider === 'telegram' ||
+                                a.provider === 'twilio') &&
+                              a.status === 'sent'
                           ).length;
                           const failed = event.notificationAttempts.filter((a) => a.status === 'failed').length;
                           if (realSent > 0 && failed > 0) return `${realSent} delivered · ${failed} failed`;
@@ -220,6 +276,15 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
                         Update Status
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(event)}
+                      aria-label="Delete SOS event"
+                      title="Delete SOS event"
+                      className="inline-flex h-[38px] w-[38px] items-center justify-center rounded-xl border border-line text-muted transition-colors hover:border-signal/30 hover:bg-signal-soft hover:text-signal"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
                   </div>
                 </div>
 
@@ -227,7 +292,15 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
                   <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1.5 border-t border-line pt-3 text-xs text-muted">
                     {event.notificationAttempts.map((a, idx) => {
                       const channel =
-                        a.provider === 'telegram' ? 'Telegram' : a.provider === 'twilio' ? 'Twilio' : 'Manual';
+                        a.provider === 'inapp'
+                          ? 'In-App'
+                          : a.provider === 'email'
+                            ? 'Email'
+                            : a.provider === 'telegram'
+                              ? 'Telegram'
+                              : a.provider === 'twilio'
+                                ? 'Twilio'
+                                : 'Manual';
                       const label =
                         a.status === 'failed'
                           ? `${a.contactName} (${channel} failed)`
@@ -290,6 +363,40 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
           </button>
         </div>
       </Modal>
+
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        title="Clear all SOS history?"
+        description={
+          events.some((e) => e.status === 'active')
+            ? `This will permanently delete all ${events.length} recorded SOS event${events.length === 1 ? '' : 's'} (including active alert${events.filter((e) => e.status === 'active').length === 1 ? '' : 's'}) and remove their synced incoming alerts from recipients' inboxes. This cannot be undone.`
+            : `This will permanently delete all ${events.length} recorded SOS event${events.length === 1 ? '' : 's'} and remove their synced incoming alerts from recipients' inboxes. This cannot be undone.`
+        }
+        confirmLabel="Clear History"
+        tone="danger"
+        busy={clearingAll}
+        onConfirm={() => void clearAllHistory()}
+        onClose={() => {
+          if (!clearingAll) setClearConfirmOpen(false);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Delete SOS event?"
+        description={
+          deleteTarget?.status === 'active'
+            ? "This alert is still active. Deleting it will permanently remove this record and its synced incoming alert from recipients' inboxes. This cannot be undone."
+            : "This will permanently remove this SOS record and its synced incoming alert from recipients' inboxes. This cannot be undone."
+        }
+        confirmLabel="Delete"
+        tone="danger"
+        busy={deletingOne}
+        onConfirm={() => void deleteSingleEvent()}
+        onClose={() => {
+          if (!deletingOne) setDeleteTarget(null);
+        }}
+      />
     </div>
   );
 }

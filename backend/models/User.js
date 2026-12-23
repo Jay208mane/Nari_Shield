@@ -20,16 +20,42 @@ const userSchema = new mongoose.Schema(
     },
     phone: {
       type: String,
-      required: [true, 'Phone number is required'],
+      required: function () {
+        return this.authProvider !== 'google';
+      },
       unique: true,
+      sparse: true,
       trim: true,
-      match: [/^\+?[0-9]{10,15}$/, 'Please provide a valid phone number'],
+      match: [/^\+?[0-9]{7,15}$/, 'Please provide a valid phone number'],
     },
     password: {
       type: String,
-      required: [true, 'Password is required'],
+      required: function () {
+        return this.authProvider !== 'google';
+      },
       minlength: [6, 'Password must be at least 6 characters'],
       select: false,
+    },
+    authProvider: {
+      type: String,
+      enum: ['local', 'google'],
+      default: 'local',
+    },
+    googleId: {
+      type: String,
+      unique: true,
+      sparse: true,
+      select: false,
+    },
+    resetPasswordTokenHash: {
+      type: String,
+      select: false,
+      default: null,
+    },
+    resetPasswordExpiresAt: {
+      type: Date,
+      select: false,
+      default: null,
     },
     role: {
       type: String,
@@ -50,12 +76,13 @@ const userSchema = new mongoose.Schema(
 // Mongoose 9: async pre-hooks must NOT call next().
 // Mongoose resolves the hook from the returned Promise automatically.
 userSchema.pre('save', async function () {
-  if (!this.isModified('password')) return;
+  if (!this.isModified('password') || !this.password) return;
   this.password = await bcrypt.hash(this.password, 12);
 });
 
 // ── Instance Method: Compare password ────────────────────────────────────────
 userSchema.methods.comparePassword = async function (candidatePassword) {
+  if (!this.password) return false;
   return bcrypt.compare(candidatePassword, this.password);
 };
 

@@ -29,8 +29,8 @@ export function getCurrentCoords(highAccuracy = false): Promise<GeoCoords> {
       },
       {
         enableHighAccuracy: highAccuracy,
-        timeout: 10000,
-        maximumAge: highAccuracy ? 0 : 15000,
+        timeout: highAccuracy ? 8000 : 6000,
+        maximumAge: highAccuracy ? 5000 : 30000,
       }
     );
   });
@@ -58,33 +58,78 @@ function requestCoords(options: PositionOptions): Promise<GeoCoords> {
 }
 
 /**
- * Acquires the most accurate location available quickly for SOS alerts:
- * tries high-accuracy GPS first, and falls back to cached / network-assisted
- * location if high-accuracy times out or is unavailable indoors.
+ * Acquires location as fast as possible for SOS alerts and Telegram sharing:
+ * races a fast network/cached fix and a high-accuracy GPS fix in parallel,
+ * resolving immediately with whichever arrives first. If the network fix wins
+ * first and high-accuracy GPS later produces a sharper fix, `onRefined` fires.
  */
-export async function getBestAvailableCoords(): Promise<GeoCoords> {
-  try {
-    return await requestCoords({
+export function getBestAvailableCoords(
+  onRefined?: (coords: GeoCoords) => void
+): Promise<GeoCoords> {
+  return new Promise((resolve, reject) => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      reject(new Error('Geolocation is not supported by this browser.'));
+      return;
+    }
+
+    let settled = false;
+    let failures = 0;
+    let firstCoords: GeoCoords | null = null;
+
+    const handleFailure = (err: unknown) => {
+      const code = (err as { code?: number })?.code;
+      if (code === 1) {
+        if (!settled) {
+          settled = true;
+          reject(new Error('Location permission was denied. Allow location access in your browser site settings.'));
+        }
+        return;
+      }
+      failures += 1;
+      if (failures >= 2 && !settled) {
+        settled = true;
+        reject(new Error('Location signal is currently unavailable. Check device GPS settings.'));
+      }
+    };
+
+    const fastFix = requestCoords({
+      enableHighAccuracy: false,
+      timeout: 2500,
+      maximumAge: 120000,
+    });
+
+    const preciseFix = requestCoords({
       enableHighAccuracy: true,
-      timeout: 4500,
+      timeout: 5000,
       maximumAge: 30000,
     });
-  } catch (err) {
-    const code = (err as { code?: number })?.code;
-    // If user explicitly denied permission, don't waste time retrying.
-    if (code === 1) {
-      throw new Error('Location permission was denied. Allow location access in your browser site settings.');
-    }
-    try {
-      return await requestCoords({
-        enableHighAccuracy: false,
-        timeout: 4000,
-        maximumAge: 180000,
-      });
-    } catch {
-      throw new Error('Location signal is currently unavailable. Check device GPS settings.');
-    }
-  }
+
+    fastFix
+      .then((c) => {
+        if (!settled) {
+          settled = true;
+          firstCoords = c;
+          resolve(c);
+        }
+      })
+      .catch(handleFailure);
+
+    preciseFix
+      .then((c) => {
+        if (!settled) {
+          settled = true;
+          firstCoords = c;
+          resolve(c);
+        } else if (
+          onRefined &&
+          firstCoords &&
+          (c.accuracy == null || firstCoords.accuracy == null || c.accuracy < firstCoords.accuracy * 0.85)
+        ) {
+          onRefined(c);
+        }
+      })
+      .catch(handleFailure);
+  });
 }
 
 export function distanceKm(lat1: number, lon1: number, lat2: number, lon2: number): string {

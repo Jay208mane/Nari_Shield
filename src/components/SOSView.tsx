@@ -112,7 +112,13 @@ export function SOSView({
   }, []);
 
   const acquireLocation = useCallback((): Promise<GeoCoords | null> => {
-    const p = getBestAvailableCoords()
+    const p = getBestAvailableCoords((refined) => {
+      if (activeRef.current) {
+        coordsRef.current = refined;
+        setLiveCoords(refined);
+        setLocHint(`Coordinates locked (±${refined.accuracy != null ? Math.round(refined.accuracy) : '?'}m)`);
+      }
+    })
       .then((c) => {
         if (activeRef.current) {
           coordsRef.current = c;
@@ -153,7 +159,7 @@ export function SOSView({
         (pos) => {
           if (!activeRef.current) return;
           const now = Date.now();
-          if (now - lastSent < 8000) return;
+          if (now - lastSent < 5000) return;
           lastSent = now;
           const nextCoords: GeoCoords = {
             latitude: pos.coords.latitude,
@@ -182,7 +188,7 @@ export function SOSView({
         () => {
           if (activeRef.current) setLiveSyncing(false);
         },
-        { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+        { enableHighAccuracy: true, maximumAge: 2000, timeout: 8000 }
       );
       setLiveSyncing(true);
     },
@@ -200,7 +206,7 @@ export function SOSView({
         const pending = locPromiseRef.current ?? acquireLocation();
         c = await Promise.race([
           pending,
-          new Promise<GeoCoords | null>((resolve) => window.setTimeout(() => resolve(coordsRef.current), 2500)),
+          new Promise<GeoCoords | null>((resolve) => window.setTimeout(() => resolve(coordsRef.current), 1200)),
         ]);
         if (c) {
           coordsRef.current = c;
@@ -459,7 +465,9 @@ export function SOSView({
           };
 
           const sentRealAttempts = createdEvent.notificationAttempts.filter(
-            (a) => (a.provider === 'telegram' || a.provider === 'twilio') && a.status === 'sent'
+            (a) =>
+              (a.provider === 'inapp' || a.provider === 'email' || a.provider === 'telegram' || a.provider === 'twilio') &&
+              a.status === 'sent'
           );
           const failedAttempts = createdEvent.notificationAttempts.filter((a) => a.status === 'failed');
           const manualOnlyAttempts = createdEvent.notificationAttempts.filter((a) => a.provider === 'mock');
@@ -524,7 +532,17 @@ export function SOSView({
                       ? `Delivery failed for ${failedAttempts.length} attempt${failedAttempts.length === 1 ? '' : 's'} — use SMS / WhatsApp below`
                       : anyAutoDelivered
                         ? `Sent automatically via ${Array.from(
-                            new Set(sentRealAttempts.map((a) => (a.provider === 'telegram' ? 'Telegram' : 'Twilio SMS')))
+                            new Set(
+                              sentRealAttempts.map((a) =>
+                                a.provider === 'inapp'
+                                  ? 'In-App'
+                                  : a.provider === 'email'
+                                    ? 'Email'
+                                    : a.provider === 'telegram'
+                                      ? 'Telegram'
+                                      : 'Twilio SMS'
+                              )
+                            )
                           ).join(' + ')} (${sentRealAttempts.length})`
                         : serverTelegramReady
                           ? 'No contacts linked to Telegram yet — send via SMS or WhatsApp'
@@ -584,15 +602,21 @@ export function SOSView({
                   <ul className="divide-y divide-line text-xs">
                     {createdEvent.notificationAttempts.map((a, idx) => {
                       const statusLabel =
-                        a.provider === 'telegram'
-                          ? a.status === 'sent'
-                            ? 'Delivered via Telegram Bot (with GPS pin)'
-                            : a.errorDetail || 'Telegram delivery failed'
-                          : a.provider === 'twilio'
+                        a.provider === 'inapp'
+                          ? 'Delivered directly to their NariShield inbox'
+                          : a.provider === 'email'
                             ? a.status === 'sent'
-                              ? 'Accepted by Twilio SMS'
-                              : a.errorDetail || 'Twilio SMS delivery failed'
-                            : a.errorDetail || 'Manual send required — tap SMS or WA';
+                              ? `Sent via Email${a.contactEmail ? ` (${a.contactEmail})` : ''}`
+                              : a.errorDetail || 'Email delivery failed'
+                            : a.provider === 'telegram'
+                              ? a.status === 'sent'
+                                ? 'Delivered via Telegram Bot (with GPS pin)'
+                                : a.errorDetail || 'Telegram delivery failed'
+                              : a.provider === 'twilio'
+                                ? a.status === 'sent'
+                                  ? 'Accepted by Twilio SMS'
+                                  : a.errorDetail || 'Twilio SMS delivery failed'
+                                : a.errorDetail || 'Manual send required — tap SMS or WA';
                       const statusColor =
                         a.status === 'failed'
                           ? 'text-signal'

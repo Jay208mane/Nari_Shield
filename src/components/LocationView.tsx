@@ -9,9 +9,11 @@ import {
   Radio,
   Square,
   MessageSquare,
+  Send,
 } from 'lucide-react';
+import { apiRequest } from '../lib/api';
 import { formatCoord } from '../lib/geo';
-import { buildLocationMessage, buildSmsHref } from '../lib/sms';
+import { buildLocationMessage, buildSmsHref, buildWhatsAppHref } from '../lib/sms';
 import type { EmergencyContact, GeoCoords } from '../types';
 
 interface LocationViewProps {
@@ -20,6 +22,8 @@ interface LocationViewProps {
   coords: GeoCoords | null;
   status: 'idle' | 'loading' | 'granted' | 'error';
   error: string;
+  emailConfigured: boolean;
+  telegramConfigured: boolean;
   onRefresh: () => void;
   onCoordsUpdate: (coords: GeoCoords) => void;
   onNotify: (tone: 'success' | 'error' | 'info', text: string) => void;
@@ -31,13 +35,22 @@ export function LocationView({
   coords,
   status,
   error,
+  emailConfigured,
+  telegramConfigured,
   onRefresh,
   onCoordsUpdate,
   onNotify,
 }: LocationViewProps) {
   const [copied, setCopied] = useState<'coords' | 'link' | null>(null);
   const [watching, setWatching] = useState(false);
+  const [sendingInstant, setSendingInstant] = useState(false);
   const watchIdRef = useRef<number | null>(null);
+  const instantContactCount = contacts.filter(
+    (c) =>
+      Boolean(c.inAppLinked) ||
+      (emailConfigured && Boolean(c.email)) ||
+      (telegramConfigured && c.telegramStatus === 'connected')
+  ).length;
 
   useEffect(() => {
     return () => {
@@ -111,6 +124,26 @@ export function LocationView({
       }
     }
     await copyText('link', message);
+  };
+
+  const sendInstantShare = async () => {
+    if (!coords || sendingInstant) return;
+    setSendingInstant(true);
+    try {
+      const res = await apiRequest<{ success: boolean; message: string }>('/api/location/share', {
+        method: 'POST',
+        body: JSON.stringify({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          accuracy: coords.accuracy,
+        }),
+      });
+      onNotify('success', res.message || 'Live location sent to trusted contacts.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Could not send live location.');
+    } finally {
+      setSendingInstant(false);
+    }
   };
 
   return (
@@ -210,6 +243,19 @@ export function LocationView({
             </p>
 
             <div className="grid grid-cols-1 gap-3 pt-2 sm:grid-cols-2">
+              {instantContactCount > 0 && (
+                <button
+                  type="button"
+                  disabled={sendingInstant}
+                  onClick={() => void sendInstantShare()}
+                  className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl bg-safe px-4 py-2.5 text-sm font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-60 whitespace-nowrap sm:col-span-2"
+                >
+                  <Send className={`h-4 w-4 shrink-0 ${sendingInstant ? 'animate-pulse' : ''}`} />
+                  {sendingInstant
+                    ? 'Sending live location...'
+                    : `Send Live Location (${instantContactCount})`}
+                </button>
+              )}
               <a
                 href={buildSmsHref(
                   contacts.map((c) => c.phone),
@@ -219,6 +265,15 @@ export function LocationView({
               >
                 <MessageSquare className="h-4 w-4 shrink-0" />
                 Send via SMS
+              </a>
+              <a
+                href={buildWhatsAppHref(contacts[0]?.phone, buildLocationMessage(userName, coords))}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-safe/35 bg-safe-soft px-4 py-2.5 text-sm font-semibold text-safe transition-colors hover:bg-safe hover:text-white whitespace-nowrap"
+              >
+                <Send className="h-4 w-4 shrink-0" />
+                Send on WhatsApp
               </a>
               <button
                 type="button"
@@ -240,7 +295,7 @@ export function LocationView({
                 href={mapsUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-line px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle whitespace-nowrap"
+                className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-line px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle whitespace-nowrap sm:col-span-2"
               >
                 <ExternalLink className="h-4 w-4 shrink-0" />
                 Open Map

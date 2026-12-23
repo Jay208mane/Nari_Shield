@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { formatCoord, getInitials } from '../lib/geo';
 import { buildSmsHref, buildSosMessage, getEventContactPhones } from '../lib/sms';
-import type { EmergencyContact, GeoCoords, SosEvent, User, ViewId } from '../types';
+import type { EmergencyContact, GeoCoords, InAppAlert, SosEvent, User, ViewId } from '../types';
 
 interface HomeViewProps {
   user: User;
@@ -22,6 +22,7 @@ interface HomeViewProps {
   locError: string;
   contacts: EmergencyContact[];
   events: SosEvent[];
+  incomingAlerts?: InAppAlert[];
   motionListening: boolean;
   smsConfigured: boolean;
   telegramConfigured: boolean;
@@ -44,6 +45,7 @@ export function HomeView({
   locError,
   contacts,
   events,
+  incomingAlerts = [],
   motionListening,
   smsConfigured,
   telegramConfigured,
@@ -54,6 +56,7 @@ export function HomeView({
 }: HomeViewProps) {
   const firstName = user.name.trim().split(/\s+/)[0] || 'there';
   const activeEvent = events.find((e) => e.status === 'active');
+  const activeIncomingSos = incomingAlerts.find((a) => a.kind === 'sos' && a.status === 'active');
   const telegramLinkedCount = contacts.filter((c) => c.telegramStatus === 'connected').length;
 
   return (
@@ -98,6 +101,52 @@ export function HomeView({
           </button>
         </div>
       </div>
+
+      {/* Incoming Active SOS Banner from someone who added you */}
+      {activeIncomingSos && (
+        <div
+          role="alert"
+          className="flex flex-col gap-3 rounded-2xl border border-signal bg-signal text-white p-5 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" />
+            <div>
+              <p className="text-sm font-bold">
+                URGENT: {activeIncomingSos.senderName} triggered an SOS!
+              </p>
+              <p className="mt-0.5 text-xs text-white/90">
+                Listed as {activeIncomingSos.relationship}
+                {activeIncomingSos.location.available &&
+                activeIncomingSos.location.latitude != null &&
+                activeIncomingSos.location.longitude != null
+                  ? ` · ${formatCoord(activeIncomingSos.location.latitude)}, ${formatCoord(activeIncomingSos.location.longitude)}`
+                  : ' · Location pending'}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {activeIncomingSos.location.available &&
+              activeIncomingSos.location.latitude != null &&
+              activeIncomingSos.location.longitude != null && (
+                <a
+                  href={`https://www.google.com/maps?q=${activeIncomingSos.location.latitude},${activeIncomingSos.location.longitude}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[38px] items-center rounded-xl bg-white px-4 text-xs font-bold text-signal hover:bg-white/90 whitespace-nowrap"
+                >
+                  Open Live Map
+                </a>
+              )}
+            <button
+              type="button"
+              onClick={() => onNavigate('alerts')}
+              className="inline-flex min-h-[38px] items-center rounded-xl border border-white/40 px-4 text-xs font-semibold text-white hover:bg-white/10 whitespace-nowrap"
+            >
+              View Alerts
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Active SOS Alert Banner (only shown when a real active event exists) */}
       {activeEvent && (

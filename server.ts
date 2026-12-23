@@ -8,6 +8,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
+import { initializeApp as initAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
+import { getAuth as getAdminAuth, type Auth as FirebaseAdminAuth } from 'firebase-admin/auth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +17,152 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 const SOS_COOLDOWN_MS = 2 * 60 * 1000;
+const RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
+const RESET_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
+// Initialize Firebase Admin strictly with projectId for ID token verification (requires no IAM role).
+// Always prefer firebase-applet-config.json so the server verifies against the exact same project
+// the browser client signs into; fall back to FIREBASE_PROJECT_ID only when the config file is absent.
+function initFirebaseTokenVerifier(): { auth: FirebaseAdminAuth | null; projectId: string } {
+  try {
+    let projectId = '';
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+      if (typeof parsed.projectId === 'string') {
+        const candidate = parsed.projectId.trim();
+        if (candidate && candidate !== 'remixed-project-id') {
+          projectId = candidate;
+        }
+      }
+    }
+    const envProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+    if (!projectId && envProjectId && envProjectId !== 'remixed-project-id') {
+      projectId = envProjectId;
+    } else if (projectId && envProjectId && envProjectId !== projectId) {
+      console.warn(
+        `FIREBASE_PROJECT_ID (${envProjectId}) differs from firebase-applet-config.json (${projectId}); using firebase-applet-config.json to match browser sign-in.`
+      );
+    }
+    if (!projectId) {
+      return { auth: null, projectId: '' };
+    }
+    const existing = getAdminApps().find((a) => a.name === 'narishield-auth-verifier');
+    const adminApp = existing ?? initAdminApp({ projectId }, 'narishield-auth-verifier');
+    return { auth: getAdminAuth(adminApp), projectId };
+  } catch (err) {
+    console.warn('Firebase token verifier unavailable — Google Sign-In disabled.', err instanceof Error ? err.message : '');
+    return { auth: null, projectId: '' };
+  }
+}
+
+const { auth: firebaseAdminAuth, projectId: firebaseProjectId } = initFirebaseTokenVerifier();
+
+let googleCertCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function fetchGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+  if (googleCertCache && googleCertCache.expiresAt > Date.now()) {
+    return googleCertCache.certs;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+      { signal: controller.signal }
+    );
+    if (!res.ok) {
+      throw new Error(`Certificate fetch failed (HTTP ${res.status})`);
+    }
+    const certs = (await res.json()) as Record<string, string>;
+    const cacheControl = res.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const ttlMs = maxAgeMatch ? Math.min(Number(maxAgeMatch[1]) * 1000, 6 * 60 * 60 * 1000) : 60 * 60 * 1000;
+    googleCertCache = { certs, expiresAt: Date.now() + Math.max(ttlMs, 60 * 1000) };
+    return certs;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+interface VerifiedFirebaseIdentity {
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+}
+
+/**
+ * Cryptographic RS256 fallback verifier used when firebase-admin rejects a fresh
+ * token solely because the container clock lags a few seconds behind Google's `iat`.
+ * Still strictly verifies signature against Google's official x509 certs, aud, iss, and exp.
+ */
+async function verifyFirebaseIdTokenWithCerts(
+  idToken: string,
+  expectedProjectId: string
+): Promise<VerifiedFirebaseIdentity> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) throw new Error('Malformed JWT');
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    throw new Error('Invalid JWT header');
+  }
+
+  const certs = await fetchGoogleSecureTokenCerts();
+  const pem = certs[header.kid];
+  if (!pem) {
+    throw new Error('Unknown signing key');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuf = Buffer.from(sigB64, 'base64url');
+  if (!verifier.verify(pem, sigBuf)) {
+    throw new Error('Invalid JWT signature');
+  }
+
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    iss?: string;
+    aud?: string;
+    sub?: string;
+    iat?: number;
+    exp?: number;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== expectedProjectId) {
+    throw new Error('Audience mismatch');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${expectedProjectId}`) {
+    throw new Error('Issuer mismatch');
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) {
+    throw new Error('Invalid subject');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Token expired');
+  }
+  // Allow up to 60 seconds of server-vs-Google clock skew on issued-at time
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 60) {
+    throw new Error('Token issued in the future');
+  }
+
+  return {
+    uid: payload.sub,
+    email: payload.email,
+    email_verified: payload.email_verified,
+    name: payload.name,
+  };
+}
 
 type UserRole = 'user' | 'admin';
 type SosStatus = 'active' | 'resolved' | 'cancelled' | 'false_alarm';
@@ -28,6 +176,11 @@ interface UserRecord {
   email: string;
   phone: string;
   passwordHash: string;
+  authProvider?: 'local' | 'google';
+  googleId?: string | null;
+  tokenVersion?: number;
+  resetPasswordTokenHash?: string | null;
+  resetPasswordExpiresAt?: string | null;
   role: UserRole;
   isVerified: boolean;
   countdownSeconds: 3 | 5 | 10;
@@ -46,6 +199,7 @@ interface ContactRecord {
   userId: string;
   name: string;
   phone: string;
+  email?: string | null;
   relationship: string;
   telegramChatId?: string;
   telegramStatus?: TelegramConnectionStatus;
@@ -62,11 +216,35 @@ interface ContactRecord {
 interface NotificationAttempt {
   contactName: string;
   contactPhone: string;
+  contactEmail?: string | null;
   relationship: string;
-  provider: 'telegram' | 'twilio' | 'mock';
+  provider: 'inapp' | 'email' | 'telegram' | 'twilio' | 'mock';
   status: 'sent' | 'failed';
   errorDetail?: string | null;
   attemptedAt: string;
+}
+
+interface InAppAlertRecord {
+  id: string;
+  recipientUserId: string;
+  senderUserId: string;
+  senderName: string;
+  relationship: string;
+  kind: 'sos' | 'location';
+  sosEventId?: string | null;
+  status: 'active' | 'resolved';
+  triggerSource: TriggerSource;
+  note: string;
+  location: {
+    latitude: number | null;
+    longitude: number | null;
+    accuracy: number | null;
+    available: boolean;
+    updatedAt?: string;
+  };
+  read: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface SosEventRecord {
@@ -98,11 +276,15 @@ const usersById = new Map<string, UserRecord>();
 const usersByEmail = new Map<string, string>();
 const contactsById = new Map<string, ContactRecord>();
 const sosEventsById = new Map<string, SosEventRecord>();
+const inAppAlertsById = new Map<string, InAppAlertRecord>();
+let lastTelegramUpdateId = 0;
 
 interface PersistedSnapshot {
   users: UserRecord[];
   contacts: ContactRecord[];
   sosEvents: SosEventRecord[];
+  inAppAlerts?: InAppAlertRecord[];
+  lastTelegramUpdateId?: number;
 }
 
 function loadStore() {
@@ -112,6 +294,9 @@ function loadStore() {
     const parsed = JSON.parse(raw) as Partial<PersistedSnapshot>;
     for (const u of parsed.users ?? []) {
       if (u && typeof u.id === 'string' && typeof u.email === 'string' && typeof u.passwordHash === 'string') {
+        if (!u.authProvider) {
+          u.authProvider = u.googleId ? 'google' : 'local';
+        }
         usersById.set(u.id, u);
         usersByEmail.set(u.email.toLowerCase(), u.id);
       }
@@ -129,6 +314,14 @@ function loadStore() {
         sosEventsById.set(e.id, e);
       }
     }
+    for (const a of parsed.inAppAlerts ?? []) {
+      if (a && typeof a.id === 'string' && typeof a.recipientUserId === 'string' && typeof a.senderUserId === 'string') {
+        inAppAlertsById.set(a.id, a);
+      }
+    }
+    if (typeof parsed.lastTelegramUpdateId === 'number' && Number.isFinite(parsed.lastTelegramUpdateId) && parsed.lastTelegramUpdateId > 0) {
+      lastTelegramUpdateId = parsed.lastTelegramUpdateId;
+    }
   } catch {
     console.warn('Could not load local store — starting with empty state.');
   }
@@ -140,6 +333,8 @@ function saveStore() {
       users: Array.from(usersById.values()),
       contacts: Array.from(contactsById.values()),
       sosEvents: Array.from(sosEventsById.values()),
+      inAppAlerts: Array.from(inAppAlertsById.values()).slice(-500),
+      lastTelegramUpdateId,
     };
     const tmpFile = `${DATA_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
@@ -162,6 +357,9 @@ function sanitizeUser(u: UserRecord) {
     phone: u.phone,
     role: u.role,
     isVerified: u.isVerified,
+    authProvider: u.authProvider ?? (u.googleId ? 'google' : 'local'),
+    hasPassword: Boolean(u.passwordHash),
+    googleLinked: Boolean(u.googleId),
     countdownSeconds: u.countdownSeconds,
     soundAlert: u.soundAlert,
     shakeDetect: u.shakeDetect,
@@ -170,6 +368,309 @@ function sanitizeUser(u: UserRecord) {
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
+}
+
+function isEmailConfigured(): boolean {
+  return Boolean(cleanEnv('RESEND_API_KEY') && cleanEnv('EMAIL_FROM'));
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isAllowedAppHost(host: string): boolean {
+  const hostname = host.split(':')[0].toLowerCase();
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.run.app');
+}
+
+function resolveAppOrigin(req: Request): string {
+  const configured = cleanEnv('APP_URL');
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to validated host header
+    }
+  }
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const hostHeader = String(req.headers.host || '').split(',')[0].trim();
+  const candidate =
+    /^[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/.test(forwardedHost) && isAllowedAppHost(forwardedHost)
+      ? forwardedHost
+      : /^[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/.test(hostHeader) && isAllowedAppHost(hostHeader)
+        ? hostHeader
+        : `localhost:${PORT}`;
+  const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(candidate);
+  return `${isLocal ? 'http' : 'https'}://${candidate}`;
+}
+
+async function sendPasswordResetEmail(
+  toEmail: string,
+  userName: string,
+  resetUrl: string
+): Promise<{ sent: boolean; error?: string }> {
+  const apiKey = cleanEnv('RESEND_API_KEY');
+  const from = cleanEnv('EMAIL_FROM');
+  if (!apiKey || !from) {
+    return { sent: false, error: 'Email delivery is not configured.' };
+  }
+
+  const safeName = escapeHtml(userName || 'there');
+  const safeUrl = escapeHtml(resetUrl);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from,
+        to: [toEmail],
+        subject: 'Reset your NariShield password',
+        text: [
+          `Hello ${userName || 'there'},`,
+          '',
+          'We received a request to reset your NariShield password.',
+          'Open this link within 15 minutes to choose a new password:',
+          resetUrl,
+          '',
+          'If you did not request this, you can safely ignore this email.',
+        ].join('\n'),
+        html: [
+          `<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#1F181D;max-width:480px;margin:0 auto;padding:24px;">`,
+          `<h2 style="margin:0 0 12px;color:#8B1A4A;">Reset your NariShield password</h2>`,
+          `<p>Hello ${safeName},</p>`,
+          `<p>We received a request to reset your NariShield password. This link expires in 15 minutes.</p>`,
+          `<p style="margin:24px 0;"><a href="${safeUrl}" style="display:inline-block;background:#8B1A4A;color:#FFFFFF;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:600;">Reset Password</a></p>`,
+          `<p style="font-size:13px;color:#655A62;">If you did not request this change, you can safely ignore this email.</p>`,
+          `</div>`,
+        ].join(''),
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      return { sent: false, error: `Email service rejected request (HTTP ${res.status}).` };
+    }
+    return { sent: true };
+  } catch {
+    return { sent: false, error: 'Could not reach the email delivery service.' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function normalizePhoneDigits(raw?: string | null): string {
+  if (!raw) return '';
+  return raw.replace(/\D/g, '');
+}
+
+function phonesMatch(aRaw?: string | null, bRaw?: string | null): boolean {
+  const a = normalizePhoneDigits(aRaw);
+  const b = normalizePhoneDigits(bRaw);
+  if (a.length < 7 || b.length < 7) return false;
+  if (a === b) return true;
+  if (a.length >= 10 && b.length >= 10) {
+    return a.slice(-10) === b.slice(-10);
+  }
+  return false;
+}
+
+function contactMatchesUser(contact: ContactRecord, user: UserRecord): boolean {
+  if (contact.userId === user.id) return false;
+  const cEmail = typeof contact.email === 'string' ? contact.email.trim().toLowerCase() : '';
+  const uEmail = user.email.trim().toLowerCase();
+  if (cEmail && uEmail && cEmail === uEmail) return true;
+  return phonesMatch(contact.phone, user.phone);
+}
+
+function findMatchingUserForContact(contact: ContactRecord): UserRecord | null {
+  const cEmail = typeof contact.email === 'string' ? contact.email.trim().toLowerCase() : '';
+  if (cEmail) {
+    const uid = usersByEmail.get(cEmail);
+    if (uid && uid !== contact.userId) {
+      const found = usersById.get(uid);
+      if (found) return found;
+    }
+  }
+  for (const candidate of usersById.values()) {
+    if (candidate.id === contact.userId) continue;
+    if (phonesMatch(contact.phone, candidate.phone)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function sanitizeInAppAlert(a: InAppAlertRecord) {
+  return {
+    id: a.id,
+    senderName: a.senderName,
+    relationship: a.relationship,
+    kind: a.kind,
+    sosEventId: a.sosEventId ?? null,
+    status: a.status,
+    triggerSource: a.triggerSource,
+    note: a.note,
+    location: a.location,
+    read: a.read,
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt,
+  };
+}
+
+async function sendAlertEmail(params: {
+  toEmail: string;
+  contactName: string;
+  senderName: string;
+  kind: 'sos' | 'location' | 'location_update';
+  triggerSource?: TriggerSource;
+  note?: string;
+  location: SosEventRecord['location'];
+}): Promise<{ status: 'sent' | 'failed'; errorDetail: string | null }> {
+  const apiKey = cleanEnv('RESEND_API_KEY');
+  const from = cleanEnv('EMAIL_FROM');
+  if (!apiKey || !from) {
+    return { status: 'failed', errorDetail: 'Email delivery is not configured on the server.' };
+  }
+  if (!EMAIL_RE.test(params.toEmail)) {
+    return { status: 'failed', errorDetail: 'Invalid recipient email address.' };
+  }
+
+  const { senderName, contactName, kind, location } = params;
+  const note = params.note?.trim() ?? '';
+  const hasCoords = location.available && location.latitude != null && location.longitude != null;
+  const latFixed = hasCoords ? location.latitude!.toFixed(6) : '';
+  const lngFixed = hasCoords ? location.longitude!.toFixed(6) : '';
+  const accSuffix = hasCoords && location.accuracy != null ? ` (±${Math.round(location.accuracy)}m)` : '';
+  const mapUrl = hasCoords ? `https://www.google.com/maps?q=${latFixed},${lngFixed}` : '';
+
+  const subject =
+    kind === 'sos'
+      ? `URGENT SOS ALERT from ${senderName} — NariShield`
+      : kind === 'location_update'
+        ? `Location Update for Active SOS from ${senderName}`
+        : `Live Location from ${senderName} — NariShield`;
+
+  const triggerLabel =
+    kind === 'sos' && params.triggerSource === 'drop'
+      ? ' (triggered by sudden drop detection)'
+      : kind === 'sos' && params.triggerSource === 'shake'
+        ? ' (triggered by phone shake detection)'
+        : '';
+
+  const heading =
+    kind === 'sos'
+      ? `Emergency SOS Alert from ${senderName}${triggerLabel}`
+      : kind === 'location_update'
+        ? `Updated Location for ${senderName}'s Active SOS`
+        : `${senderName} shared their live location`;
+
+  const textLines = [
+    `Hi ${contactName},`,
+    '',
+    kind === 'sos'
+      ? `SOS ALERT from ${senderName}${triggerLabel}! I need immediate help.`
+      : kind === 'location_update'
+        ? `Updated coordinates for the active SOS alert from ${senderName}:`
+        : `${senderName} shared their current live location with you via NariShield:`,
+  ];
+  if (note) textLines.push(`Note: ${note}`);
+  if (hasCoords) {
+    textLines.push(`Live map: ${mapUrl}`);
+    textLines.push(`Coordinates: ${latFixed}, ${lngFixed}${accSuffix}`);
+  } else {
+    textLines.push('Location was unavailable — please call immediately.');
+  }
+  if (kind === 'sos') {
+    textLines.push('', 'Emergency helplines (India): 112 (Emergency), 1091 (Women Helpline).');
+  }
+  textLines.push('', 'Sent automatically via NariShield.');
+
+  const safeHeading = escapeHtml(heading);
+  const safeContactName = escapeHtml(contactName);
+  const safeNote = escapeHtml(note);
+  const safeMapUrl = escapeHtml(mapUrl);
+  const accent = kind === 'sos' ? '#C62828' : '#8B1A4A';
+
+  const html = [
+    `<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#1F181D;max-width:520px;margin:0 auto;padding:24px;border:1px solid #E9E2DC;border-radius:16px;">`,
+    `<h2 style="margin:0 0 12px;color:${accent};font-size:20px;">${safeHeading}</h2>`,
+    `<p style="margin:0 0 12px;">Hi ${safeContactName},</p>`,
+    note ? `<p style="margin:0 0 12px;padding:12px;background:#FAF8F6;border-radius:10px;"><strong>Note:</strong> ${safeNote}</p>` : '',
+    hasCoords
+      ? `<p style="margin:16px 0;"><a href="${safeMapUrl}" style="display:inline-block;background:${accent};color:#FFFFFF;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:600;">Open Live Location in Maps</a></p><p style="font-size:13px;color:#655A62;">Coordinates: ${escapeHtml(`${latFixed}, ${lngFixed}${accSuffix}`)}</p>`
+      : `<p style="font-size:14px;color:#C62828;font-weight:600;">GPS location was unavailable — please call immediately.</p>`,
+    kind === 'sos'
+      ? `<p style="font-size:13px;color:#655A62;margin-top:16px;">If immediate help is needed, call <strong>112</strong> (National Emergency) or <strong>1091</strong> (Women Helpline).</p>`
+      : '',
+    `<p style="font-size:12px;color:#8A7E87;margin-top:20px;border-top:1px solid #E9E2DC;padding-top:12px;">Sent privately via NariShield to an explicitly added trusted contact.</p>`,
+    `</div>`,
+  ].join('');
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from,
+        to: [params.toEmail],
+        subject,
+        text: textLines.join('\n'),
+        html,
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { status: 'failed', errorDetail: `Email service rejected request (HTTP ${res.status}).` };
+    }
+    return { status: 'sent', errorDetail: null };
+  } catch {
+    return { status: 'failed', errorDetail: 'Email delivery timed out or could not be reached.' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// In-memory sliding-window rate limiter for authentication routes
+const authAttempts = new Map<string, number[]>();
+function isRateLimited(bucket: string, key: string, maxRequests: number, windowMs: number): boolean {
+  const fullKey = `${bucket}:${key}`;
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const recent = (authAttempts.get(fullKey) ?? []).filter((ts) => ts > cutoff);
+  if (recent.length >= maxRequests) {
+    authAttempts.set(fullKey, recent);
+    return true;
+  }
+  recent.push(now);
+  authAttempts.set(fullKey, recent);
+  if (authAttempts.size > 2000) {
+    const oldestKey = authAttempts.keys().next().value;
+    if (oldestKey) authAttempts.delete(oldestKey);
+  }
+  return false;
+}
+
+function getClientIp(req: Request): string {
+  return String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
 }
 
 function cleanEnv(name: string): string {
@@ -253,6 +754,8 @@ function sanitizeContact(c: ContactRecord) {
     userId: c.userId,
     name: c.name,
     phone: c.phone,
+    email: c.email ?? null,
+    inAppLinked: Boolean(findMatchingUserForContact(c)),
     relationship: c.relationship,
     telegramStatus: status,
     telegramDisplayName: c.telegramDisplayName ?? null,
@@ -296,7 +799,15 @@ function describeTelegramError(status: number, description?: string): string {
 let botInfoCache: {
   tokenFingerprint: string;
   expiresAt: number;
-  data: { botUsername: string | null; botName: string | null; webhookActive: boolean; error: string | null };
+  data: {
+    botUsername: string | null;
+    botName: string | null;
+    webhookActive: boolean;
+    webhookUrl: string | null;
+    webhookLastError: string | null;
+    pendingUpdateCount: number;
+    error: string | null;
+  };
 } | null = null;
 
 async function fetchTelegramBotInfo(forceRefresh = false): Promise<{
@@ -306,6 +817,9 @@ async function fetchTelegramBotInfo(forceRefresh = false): Promise<{
   botName: string | null;
   webhookConfigured: boolean;
   webhookActive: boolean;
+  webhookUrl: string | null;
+  webhookLastError: string | null;
+  pendingUpdateCount: number;
   error: string | null;
 }> {
   const webhookConfigured = isTelegramWebhookSecretConfigured();
@@ -318,6 +832,9 @@ async function fetchTelegramBotInfo(forceRefresh = false): Promise<{
       botName: null,
       webhookConfigured,
       webhookActive: false,
+      webhookUrl: null,
+      webhookLastError: null,
+      pendingUpdateCount: 0,
       error: null,
     };
   }
@@ -329,6 +846,9 @@ async function fetchTelegramBotInfo(forceRefresh = false): Promise<{
       botName: null,
       webhookConfigured,
       webhookActive: false,
+      webhookUrl: null,
+      webhookLastError: null,
+      pendingUpdateCount: 0,
       error: 'TELEGRAM_BOT_TOKEN format looks invalid. Copy the exact token from @BotFather (digits, colon, and key).',
     };
   }
@@ -358,21 +878,68 @@ async function fetchTelegramBotInfo(forceRefresh = false): Promise<{
         botName: null,
         webhookConfigured,
         webhookActive: false,
+        webhookUrl: null,
+        webhookLastError: null,
+        pendingUpdateCount: 0,
         error: describeTelegramError(meRes.status, meJson.description),
       };
     }
     let webhookActive = false;
+    let webhookUrl: string | null = null;
+    let webhookLastError: string | null = null;
+    let pendingUpdateCount = 0;
     if (whRes && whRes.ok) {
-      const whJson = (await whRes.json().catch(() => ({}))) as { ok?: boolean; result?: { url?: string } };
-      webhookActive = Boolean(whJson.ok && whJson.result?.url);
+      const whJson = (await whRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        result?: { url?: string; last_error_message?: string; pending_update_count?: number };
+      };
+      if (whJson.ok && whJson.result) {
+        const rawUrl = typeof whJson.result.url === 'string' ? whJson.result.url.trim() : '';
+        webhookActive = Boolean(rawUrl);
+        webhookUrl = rawUrl || null;
+        webhookLastError =
+          typeof whJson.result.last_error_message === 'string' && whJson.result.last_error_message.trim()
+            ? sanitizeTelegramText(whJson.result.last_error_message)
+            : null;
+        pendingUpdateCount =
+          typeof whJson.result.pending_update_count === 'number' ? whJson.result.pending_update_count : 0;
+
+        // Auto-clear unreachable AI Studio preview webhooks or webhooks failing with 302/401/403 auth redirects
+        // so polling mode connects reliably right away (keeping pending /start updates intact).
+        const isPreviewUrl = /^https:\/\/ais-(dev|pre)-[^/]+\.run\.app\b/i.test(rawUrl);
+        const isRedirectOrAuthFailure =
+          Boolean(webhookLastError) && /\b(301|302|307|308|401|403)\b/.test(webhookLastError!);
+        if (webhookActive && (isPreviewUrl || isRedirectOrAuthFailure)) {
+          try {
+            const delRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/deleteWebhook`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ drop_pending_updates: false }),
+              signal: controller.signal,
+            });
+            const delJson = (await delRes.json().catch(() => ({}))) as { ok?: boolean };
+            if (delRes.ok && delJson.ok) {
+              webhookActive = false;
+              webhookUrl = null;
+              webhookLastError = null;
+              lastTelegramPollError = null;
+            }
+          } catch {
+            // Leave existing status visible if cleanup request fails transiently
+          }
+        }
+      }
     }
     const data = {
       botUsername: typeof meJson.result.username === 'string' ? meJson.result.username : null,
       botName: typeof meJson.result.first_name === 'string' ? meJson.result.first_name : null,
       webhookActive,
+      webhookUrl,
+      webhookLastError,
+      pendingUpdateCount,
       error: null,
     };
-    botInfoCache = { tokenFingerprint: fingerprint, expiresAt: Date.now() + 2 * 60 * 1000, data };
+    botInfoCache = { tokenFingerprint: fingerprint, expiresAt: Date.now() + 30 * 1000, data };
     return { configured: true, tokenValid: true, webhookConfigured, ...data };
   } catch {
     return {
@@ -382,11 +949,68 @@ async function fetchTelegramBotInfo(forceRefresh = false): Promise<{
       botName: null,
       webhookConfigured,
       webhookActive: false,
+      webhookUrl: null,
+      webhookLastError: null,
+      pendingUpdateCount: 0,
       error: 'Could not reach api.telegram.org. Check network access and try again.',
     };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+const lastLivePinPushByEvent = new Map<string, number>();
+const lastTelegramLocationByUser = new Map<string, number>();
+
+async function postTelegramLocation(
+  token: string,
+  chatId: string,
+  latitude: number,
+  longitude: number,
+  timeoutMs = 5000
+): Promise<boolean> {
+  const locController = new AbortController();
+  const locTimeout = setTimeout(() => locController.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendLocation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        latitude,
+        longitude,
+      }),
+      signal: locController.signal,
+    });
+    const json = (await res.json().catch(() => ({}))) as { ok?: boolean };
+    return res.ok && Boolean(json.ok);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(locTimeout);
+  }
+}
+
+async function dispatchTelegramLocationOnly(
+  chatId: string,
+  coords: { latitude: number; longitude: number }
+): Promise<boolean> {
+  const token = cleanEnv('TELEGRAM_BOT_TOKEN');
+  if (!token || !isValidTelegramToken(token) || !isValidTelegramChatId(chatId)) return false;
+  if (!Number.isFinite(coords.latitude) || !Number.isFinite(coords.longitude)) return false;
+  return postTelegramLocation(token, chatId, coords.latitude, coords.longitude, 5000);
 }
 
 async function dispatchTelegramMessage(
@@ -405,68 +1029,59 @@ async function dispatchTelegramMessage(
     return { status: 'failed', errorDetail: 'Invalid Telegram Chat ID saved for this contact.' };
   }
 
+  const hasValidCoords =
+    Boolean(coords?.available) &&
+    coords?.latitude != null &&
+    coords?.longitude != null &&
+    Number.isFinite(coords.latitude) &&
+    Number.isFinite(coords.longitude);
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), 5000);
 
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-        disable_web_page_preview: false,
-      }),
-      signal: controller.signal,
-    });
+  // Send text message and native GPS pin in parallel so Telegram doesn't wait for two sequential round trips.
+  // Disable link preview scraping when sending coordinates so Telegram delivers instantly alongside the native map pin.
+  const messagePromise = (async () => {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text,
+          disable_web_page_preview: hasValidCoords,
+        }),
+        signal: controller.signal,
+      });
 
-    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
-    if (!res.ok || !json.ok) {
-      return {
-        status: 'failed',
-        errorDetail: describeTelegramError(res.status, json.description),
-      };
-    }
-
-    // Best-effort native GPS pin attachment when coordinates are available
-    if (
-      coords?.available &&
-      coords.latitude != null &&
-      coords.longitude != null &&
-      Number.isFinite(coords.latitude) &&
-      Number.isFinite(coords.longitude)
-    ) {
-      try {
-        const locController = new AbortController();
-        const locTimeout = setTimeout(() => locController.abort(), 5000);
-        try {
-          await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendLocation`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              chat_id: chatId,
-              latitude: coords.latitude,
-              longitude: coords.longitude,
-            }),
-            signal: locController.signal,
-          });
-        } finally {
-          clearTimeout(locTimeout);
-        }
-      } catch {
-        // Text message with Maps link already delivered successfully
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      if (!res.ok || !json.ok) {
+        return {
+          status: 'failed' as const,
+          errorDetail: describeTelegramError(res.status, json.description),
+        };
       }
+      return { status: 'sent' as const, errorDetail: null };
+    } catch {
+      return {
+        status: 'failed' as const,
+        errorDetail: 'Telegram request timed out or could not be reached.',
+      };
+    } finally {
+      clearTimeout(timeout);
     }
+  })();
 
+  const locationPromise = hasValidCoords
+    ? postTelegramLocation(token, chatId, coords!.latitude!, coords!.longitude!, 5000)
+    : Promise.resolve(false);
+
+  const [msgOutcome, locDelivered] = await Promise.all([messagePromise, locationPromise]);
+
+  if (msgOutcome.status === 'sent' || locDelivered) {
     return { status: 'sent', errorDetail: null };
-  } catch {
-    return {
-      status: 'failed',
-      errorDetail: 'Telegram request timed out or could not be reached.',
-    };
-  } finally {
-    clearTimeout(timeout);
   }
+  return msgOutcome;
 }
 
 interface TelegramIncomingChat {
@@ -480,6 +1095,7 @@ interface TelegramIncomingChat {
 
 const processedTelegramUpdateIds = new Set<number>();
 let lastTelegramPollAt = 0;
+let lastTelegramPollError: string | null = null;
 let telegramPollInFlight: Promise<void> | null = null;
 
 function formatTelegramChatName(chat: TelegramIncomingChat, fallbackId: string): string {
@@ -517,13 +1133,51 @@ async function processTelegramStartCommand(
   if (typeof rawText !== 'string' || !chat || typeof chat.id !== 'number') {
     return { matched: false, connected: false };
   }
-  const match = rawText.trim().match(/^\/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)$/);
+  const trimmed = rawText.trim();
+  const chatId = String(chat.id);
+
+  // Strict privacy-scoped bot commands: only ever return relationships tied to THIS exact chat_id.
+  if (replyEnabled && isValidTelegramChatId(chatId)) {
+    if (/^\/(?:status|connections)(?:@[A-Za-z0-9_]+)?$/i.test(trimmed)) {
+      const linkedLines: string[] = [];
+      for (const c of contactsById.values()) {
+        if (c.telegramChatId === chatId && c.telegramStatus === 'connected') {
+          const owner = usersById.get(c.userId);
+          if (owner) {
+            linkedLines.push(`• ${owner.name} (you are linked as ${c.relationship})`);
+          }
+        }
+      }
+      const replyText =
+        linkedLines.length > 0
+          ? `Your NariShield connections (private to this chat):\n${linkedLines.join('\n')}\n\nYou only receive alerts and live locations from people who explicitly added and linked your Telegram.`
+          : 'No NariShield accounts are currently linked to this Telegram chat. Ask your contact to send you a fresh one-time Connect Telegram link.';
+      await dispatchTelegramMessage(chatId, replyText);
+      return { matched: false, connected: false };
+    }
+    if (/^\/privacy(?:@[A-Za-z0-9_]+)?$/i.test(trimmed)) {
+      await dispatchTelegramMessage(
+        chatId,
+        'NariShield Privacy:\n• Live locations and SOS alerts are strictly private.\n• You can ONLY receive locations from accounts that explicitly added and linked your Telegram.\n• Other users can never see your connections or alerts.\n• Type /status anytime to see which accounts are linked to this chat.'
+      );
+      return { matched: false, connected: false };
+    }
+  }
+
+  const match = trimmed.match(/^\/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)$/);
   if (!match) {
+    if (/^\/start(?:@[A-Za-z0-9_]+)?$/i.test(trimmed) && replyEnabled) {
+      if (isValidTelegramChatId(chatId)) {
+        await dispatchTelegramMessage(
+          chatId,
+          'To link with NariShield, please open the one-time Connect Telegram link sent to you from the Trusted Contacts page so your secure linking code is included.\n\nType /status to view your linked accounts or /privacy to learn how your privacy is protected.'
+        );
+      }
+    }
     return { matched: false, connected: false };
   }
 
   const rawToken = match[1];
-  const chatId = String(chat.id);
   if (!isValidTelegramChatId(chatId)) {
     return { matched: true, connected: false, reason: 'invalid_chat_id' };
   }
@@ -577,10 +1231,12 @@ async function processTelegramStartCommand(
     return { matched: true, connected: false, reason: 'token_expired' };
   }
 
-  // Prevent linking the same Telegram account to multiple contacts accidentally
+  // Allow the same trusted Telegram account to be linked across DIFFERENT user accounts
+  // (e.g., friend of one user, son of another, brother of another, husband of another),
+  // while preventing duplicate links to two separate contacts inside the same user's account.
   let conflictingContact: ContactRecord | undefined;
   for (const other of contactsById.values()) {
-    if (other.id !== target.id && other.telegramChatId === chatId) {
+    if (other.userId === target.userId && other.id !== target.id && other.telegramChatId === chatId) {
       conflictingContact = other;
       break;
     }
@@ -589,13 +1245,13 @@ async function processTelegramStartCommand(
     target.telegramStatus = 'failed';
     target.telegramLinkTokenHash = null;
     target.telegramLinkExpiresAt = null;
-    target.telegramError = 'This Telegram account is already linked to another emergency contact.';
+    target.telegramError = 'This Telegram account is already linked to another contact in your list.';
     target.updatedAt = new Date().toISOString();
     saveStore();
     if (replyEnabled) {
       await dispatchTelegramMessage(
         chatId,
-        'This Telegram account is already linked to another emergency contact in NariShield. Disconnect that contact first if you want to relink it here.'
+        'This Telegram account is already linked to another contact in this same NariShield account. Disconnect that entry first if you want to relink it here.'
       );
     }
     return { matched: true, connected: false, reason: 'duplicate_chat_id' };
@@ -621,10 +1277,21 @@ async function processTelegramStartCommand(
   const owner = usersById.get(target.userId);
   const ownerName = owner?.name ?? 'your contact';
 
+  const linkedAccountIds = new Set<string>();
+  for (const c of contactsById.values()) {
+    if (c.telegramChatId === chatId && c.telegramStatus === 'connected') {
+      linkedAccountIds.add(c.userId);
+    }
+  }
+  const multiAccountNote =
+    linkedAccountIds.size > 1
+      ? `\nYou are now receiving alerts for ${linkedAccountIds.size} NariShield accounts.`
+      : '';
+
   if (replyEnabled) {
     await dispatchTelegramMessage(
       chatId,
-      `Connected! You are now linked as ${target.name} (${target.relationship}) to receive automatic SOS alerts from ${ownerName} via NariShield.`
+      `Connected! You are now linked as ${target.name} (${target.relationship}) to receive automatic SOS alerts from ${ownerName} via NariShield.${multiAccountNote}`
     );
     // If the contact switched Telegram accounts via Reconnect, notify the previous account cleanly
     if (previousChatId && previousChatId !== chatId) {
@@ -641,48 +1308,88 @@ async function processTelegramStartCommand(
 /**
  * Fallback polling sync used when no public Telegram webhook is registered
  * (for example inside preview/dev environments behind auth proxies).
+ * Uses `offset` so Telegram acknowledges processed updates and always returns
+ * the newest `/start <token>` confirmation even after 30+ messages.
  */
-async function syncTelegramLinksFromUpdates(): Promise<void> {
+async function syncTelegramLinksFromUpdates(force = false): Promise<void> {
   const token = cleanEnv('TELEGRAM_BOT_TOKEN');
   if (!token || !isValidTelegramToken(token)) return;
   const now = Date.now();
-  if (now - lastTelegramPollAt < 2500) return;
+  if (!force && now - lastTelegramPollAt < 2500) return;
   if (telegramPollInFlight) return telegramPollInFlight;
 
   lastTelegramPollAt = now;
   telegramPollInFlight = (async () => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
     try {
-      const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?limit=30&allowed_updates=${encodeURIComponent(JSON.stringify(['message']))}`;
-      const res = await fetch(url, { signal: controller.signal });
-      if (!res.ok) return;
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        result?: Array<{
-          update_id?: number;
-          message?: { text?: string; chat?: TelegramIncomingChat };
-        }>;
-      };
-      if (!json.ok || !Array.isArray(json.result)) return;
+      const allowedUpdates = encodeURIComponent(JSON.stringify(['message']));
+      // Catch up across multiple batches if there is a backlog of old updates
+      for (let batch = 0; batch < 5; batch++) {
+        const offsetParam = lastTelegramUpdateId > 0 ? `&offset=${lastTelegramUpdateId + 1}` : '';
+        const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?limit=100&timeout=0&allowed_updates=${allowedUpdates}${offsetParam}`;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 6000);
+        let res: globalThis.Response;
+        try {
+          res = await fetch(url, { signal: controller.signal });
+        } finally {
+          clearTimeout(timeout);
+        }
 
-      for (const upd of json.result) {
-        if (typeof upd.update_id === 'number') {
-          if (processedTelegramUpdateIds.has(upd.update_id)) continue;
-          processedTelegramUpdateIds.add(upd.update_id);
-          if (processedTelegramUpdateIds.size > 500) {
-            const first = processedTelegramUpdateIds.values().next().value;
-            if (typeof first === 'number') processedTelegramUpdateIds.delete(first);
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          description?: string;
+          result?: Array<{
+            update_id?: number;
+            message?: { text?: string; date?: number; chat?: TelegramIncomingChat };
+            edited_message?: { text?: string; date?: number; chat?: TelegramIncomingChat };
+          }>;
+        };
+
+        if (res.status === 409) {
+          lastTelegramPollError =
+            'A Telegram webhook is active on this bot and blocking automatic polling. Click "Use Polling Mode" to clear it and connect immediately.';
+          botInfoCache = null;
+          return;
+        }
+        if (!res.ok || !json.ok || !Array.isArray(json.result)) {
+          lastTelegramPollError = describeTelegramError(res.status, json.description);
+          return;
+        }
+
+        lastTelegramPollError = null;
+        if (json.result.length === 0) break;
+
+        let advancedOffset = false;
+        const nowUnixSec = Math.floor(Date.now() / 1000);
+        for (const upd of json.result) {
+          if (typeof upd.update_id === 'number') {
+            if (upd.update_id > lastTelegramUpdateId) {
+              lastTelegramUpdateId = upd.update_id;
+              advancedOffset = true;
+            }
+            if (processedTelegramUpdateIds.has(upd.update_id)) continue;
+            processedTelegramUpdateIds.add(upd.update_id);
+            if (processedTelegramUpdateIds.size > 500) {
+              const first = processedTelegramUpdateIds.values().next().value;
+              if (typeof first === 'number') processedTelegramUpdateIds.delete(first);
+            }
+          }
+          const msg = upd.message ?? upd.edited_message;
+          if (msg?.text) {
+            // Silently ignore stale updates older than 15 minutes so restarting never replays old invalid-link replies
+            const isStale = typeof msg.date === 'number' && nowUnixSec - msg.date > 15 * 60;
+            if (!isStale) {
+              await processTelegramStartCommand(msg.text, msg.chat, true);
+            }
           }
         }
-        if (upd.message?.text) {
-          await processTelegramStartCommand(upd.message.text, upd.message.chat, true);
-        }
+        if (advancedOffset) saveStore();
+
+        if (json.result.length < 100) break;
       }
     } catch {
-      // Non-fatal fallback polling error
+      lastTelegramPollError = 'Could not reach Telegram right now. Please try checking again.';
     } finally {
-      clearTimeout(timeout);
       telegramPollInFlight = null;
     }
   })();
@@ -856,8 +1563,34 @@ async function dispatchSms(
   }
 }
 
-function generateToken(userId: string): string {
-  return jwt.sign({ id: userId }, JWT_SECRET, { expiresIn: '7d' });
+function generateToken(user: UserRecord): string {
+  return jwt.sign({ id: user.id, tv: user.tokenVersion ?? 0 }, JWT_SECRET, { expiresIn: '7d' });
+}
+
+function parseFiniteCoord(raw: unknown, maxAbs: number): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && Math.abs(raw) <= maxAbs ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && Math.abs(n) <= maxAbs ? n : null;
+  }
+  return null;
+}
+
+function parseAccuracyMeters(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 && raw <= 100000 ? Math.round(raw) : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 && n <= 100000 ? Math.round(n) : null;
+  }
+  return null;
 }
 
 function isString(val: unknown): val is string {
@@ -871,7 +1604,14 @@ function cleanText(val: unknown, maxLen: number): string {
 
 // ── Express app ──────────────────────────────────────────────────────────────
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 app.use(express.json({ limit: '64kb' }));
 app.use(express.urlencoded({ extended: false }));
@@ -909,13 +1649,16 @@ function protect(req: AuthRequest, res: Response, next: NextFunction) {
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { id?: string };
+    const decoded = jwt.verify(token, JWT_SECRET) as { id?: string; tv?: number };
     if (!decoded.id) {
       return res.status(401).json({ success: false, message: 'Invalid session token.' });
     }
     const user = usersById.get(decoded.id);
     if (!user) {
       return res.status(401).json({ success: false, message: 'Account no longer exists. Please sign in again.' });
+    }
+    if ((decoded.tv ?? 0) !== (user.tokenVersion ?? 0)) {
+      return res.status(401).json({ success: false, message: 'Session was revoked after a security update. Please sign in again.' });
     }
     req.user = user;
     return next();
@@ -931,6 +1674,8 @@ app.get('/api/health', (_req, res) => {
     service: 'NariShield API',
     status: 'healthy',
     storage: 'local-persistent',
+    googleAuthConfigured: Boolean(firebaseAdminAuth),
+    emailConfigured: isEmailConfigured(),
     smsConfigured: isTwilioConfigured(),
     smsSidValid: isValidTwilioSid(cleanEnv('TWILIO_ACCOUNT_SID')),
     smsFromValid: isValidFromNumber(cleanFromNumber()),
@@ -984,6 +1729,9 @@ app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
 });
 
 app.post('/api/telegram/webhook/register', protect, async (req: AuthRequest, res: Response) => {
+  if (isRateLimited('tg_webhook_admin', req.user!.id, 6, 60 * 1000)) {
+    return res.status(429).json({ success: false, message: 'Please wait before updating the Telegram webhook again.' });
+  }
   const token = cleanEnv('TELEGRAM_BOT_TOKEN');
   const secret = cleanEnv('TELEGRAM_WEBHOOK_SECRET');
   if (!token || !isValidTelegramToken(token)) {
@@ -997,10 +1745,14 @@ app.post('/api/telegram/webhook/register', protect, async (req: AuthRequest, res
   }
 
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-  if (!host || /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host)) {
+  if (
+    !host ||
+    /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host) ||
+    /^ais-(dev|pre)-[^/]+\.run\.app\b/i.test(host)
+  ) {
     return res.status(400).json({
       success: false,
-      message: 'Telegram webhooks require a public HTTPS URL. In local preview, automatic polling fallback handles linking.',
+      message: 'Preview URLs redirect Telegram webhooks (302 Found). Automatic polling mode handles linking here without a webhook.',
     });
   }
   const webhookUrl = `https://${host}/api/telegram/webhook`;
@@ -1026,6 +1778,7 @@ app.post('/api/telegram/webhook/register', protect, async (req: AuthRequest, res
       });
     }
     botInfoCache = null;
+    lastTelegramPollError = null;
     return res.status(200).json({
       success: true,
       webhookUrl,
@@ -1033,6 +1786,46 @@ app.post('/api/telegram/webhook/register', protect, async (req: AuthRequest, res
     });
   } catch {
     return res.status(502).json({ success: false, message: 'Could not reach Telegram API to register webhook.' });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+// Clear an unreachable or stale webhook (keeping pending updates!) so automatic polling works immediately
+app.delete('/api/telegram/webhook', protect, async (req: AuthRequest, res: Response) => {
+  if (isRateLimited('tg_webhook_admin', req.user!.id, 6, 60 * 1000)) {
+    return res.status(429).json({ success: false, message: 'Please wait before updating the Telegram webhook again.' });
+  }
+  const token = cleanEnv('TELEGRAM_BOT_TOKEN');
+  if (!token || !isValidTelegramToken(token)) {
+    return res.status(400).json({ success: false, message: 'Valid TELEGRAM_BOT_TOKEN is required first.' });
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const upstream = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/deleteWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drop_pending_updates: false }),
+      signal: controller.signal,
+    });
+    const json = (await upstream.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!upstream.ok || !json.ok) {
+      return res.status(502).json({
+        success: false,
+        message: describeTelegramError(upstream.status, json.description),
+      });
+    }
+    botInfoCache = null;
+    lastTelegramPollError = null;
+    await syncTelegramLinksFromUpdates(true);
+    return res.status(200).json({
+      success: true,
+      message: 'Switched to automatic polling mode and checked for pending Telegram confirmations.',
+    });
+  } catch {
+    return res.status(502).json({ success: false, message: 'Could not reach Telegram API to remove webhook.' });
   } finally {
     clearTimeout(timeout);
   }
@@ -1083,9 +1876,260 @@ app.post('/api/telegram/test', protect, async (req: AuthRequest, res: Response) 
   });
 });
 
+// Fast one-tap location share to all linked Telegram contacts (without creating an SOS event)
+app.post('/api/telegram/location', protect, async (req: AuthRequest, res: Response) => {
+  const user = req.user!;
+  if (!isTelegramConfigured()) {
+    return res.status(400).json({ success: false, message: 'TELEGRAM_BOT_TOKEN is not configured on the server.' });
+  }
+
+  const lat = parseFiniteCoord(req.body?.latitude, 90);
+  const lng = parseFiniteCoord(req.body?.longitude, 180);
+  if (lat === null || lng === null) {
+    return res.status(400).json({ success: false, message: 'Valid latitude and longitude are required.' });
+  }
+
+  const now = Date.now();
+  const prev = lastTelegramLocationByUser.get(user.id) ?? 0;
+  if (now - prev < 3000) {
+    return res.status(429).json({ success: false, message: 'Please wait a moment before sending location again.' });
+  }
+  lastTelegramLocationByUser.set(user.id, now);
+
+  const linkedContacts = Array.from(contactsById.values()).filter(
+    (c) => c.userId === user.id && Boolean(c.telegramChatId) && c.telegramStatus === 'connected'
+  );
+  if (linkedContacts.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'No emergency contacts are linked to Telegram yet.',
+    });
+  }
+
+  const accuracy = parseAccuracyMeters(req.body?.accuracy);
+  const latFixed = lat.toFixed(6);
+  const lngFixed = lng.toFixed(6);
+  const accSuffix = accuracy != null ? ` (±${accuracy}m)` : '';
+  const body = [
+    `LIVE LOCATION from ${user.name} (NariShield):`,
+    `Map: https://www.google.com/maps?q=${latFixed},${lngFixed}`,
+    `Coords: ${latFixed}, ${lngFixed}${accSuffix}`,
+  ].join('\n');
+
+  const coordsPayload = { available: true, latitude: lat, longitude: lng };
+  const outcomes = await Promise.all(
+    linkedContacts.map((c) => dispatchTelegramMessage(c.telegramChatId!, body, coordsPayload))
+  );
+  const deliveredCount = outcomes.filter((o) => o.status === 'sent').length;
+
+  if (deliveredCount === 0) {
+    return res.status(502).json({
+      success: false,
+      deliveredCount: 0,
+      message: outcomes[0]?.errorDetail || 'Failed to deliver location via Telegram.',
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    deliveredCount,
+    totalLinked: linkedContacts.length,
+    message: `Location sent to ${deliveredCount} Telegram contact${deliveredCount === 1 ? '' : 's'}.`,
+  });
+});
+
+// Unified fast one-tap location share across ALL instant channels (In-App + Email + Telegram)
+const lastUnifiedShareByUser = new Map<string, number>();
+app.post('/api/location/share', protect, async (req: AuthRequest, res: Response) => {
+  const user = req.user!;
+  const lat = parseFiniteCoord(req.body?.latitude, 90);
+  const lng = parseFiniteCoord(req.body?.longitude, 180);
+  if (lat === null || lng === null) {
+    return res.status(400).json({ success: false, message: 'Valid latitude and longitude are required.' });
+  }
+
+  const nowMs = Date.now();
+  const prev = lastUnifiedShareByUser.get(user.id) ?? 0;
+  if (nowMs - prev < 3000) {
+    return res.status(429).json({ success: false, message: 'Please wait a moment before sharing location again.' });
+  }
+  lastUnifiedShareByUser.set(user.id, nowMs);
+
+  const userContacts = Array.from(contactsById.values()).filter((c) => c.userId === user.id);
+  if (userContacts.length === 0) {
+    return res.status(400).json({ success: false, message: 'Add at least one trusted contact first.' });
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const accuracy = parseAccuracyMeters(req.body?.accuracy);
+  const locationPayload: SosEventRecord['location'] = {
+    latitude: lat,
+    longitude: lng,
+    accuracy,
+    available: true,
+    updatedAt: nowIso,
+  };
+  const latFixed = lat.toFixed(6);
+  const lngFixed = lng.toFixed(6);
+  const accSuffix = accuracy != null ? ` (±${accuracy}m)` : '';
+  const tgBody = [
+    `LIVE LOCATION from ${user.name} (NariShield):`,
+    `Map: https://www.google.com/maps?q=${latFixed},${lngFixed}`,
+    `Coords: ${latFixed}, ${lngFixed}${accSuffix}`,
+  ].join('\n');
+
+  const emailReady = isEmailConfigured();
+  const telegramReady = isTelegramConfigured();
+
+  let inAppCount = 0;
+  let emailCount = 0;
+  let telegramCount = 0;
+  const tasks: Promise<void>[] = [];
+
+  for (const c of userContacts) {
+    const matchedUser = findMatchingUserForContact(c);
+    if (matchedUser) {
+      const alertRecord: InAppAlertRecord = {
+        id: crypto.randomUUID(),
+        recipientUserId: matchedUser.id,
+        senderUserId: user.id,
+        senderName: user.name,
+        relationship: c.relationship,
+        kind: 'location',
+        sosEventId: null,
+        status: 'active',
+        triggerSource: 'manual',
+        note: '',
+        location: locationPayload,
+        read: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      inAppAlertsById.set(alertRecord.id, alertRecord);
+      inAppCount += 1;
+    }
+
+    if (emailReady && c.email) {
+      tasks.push(
+        sendAlertEmail({
+          toEmail: c.email,
+          contactName: c.name,
+          senderName: user.name,
+          kind: 'location',
+          location: locationPayload,
+        }).then((out) => {
+          if (out.status === 'sent') emailCount += 1;
+        })
+      );
+    }
+
+    if (telegramReady && c.telegramChatId && c.telegramStatus === 'connected') {
+      tasks.push(
+        dispatchTelegramMessage(c.telegramChatId, tgBody, locationPayload).then((out) => {
+          if (out.status === 'sent') telegramCount += 1;
+        })
+      );
+    }
+  }
+
+  if (inAppCount > 0) saveStore();
+  await Promise.allSettled(tasks);
+
+  const channels: string[] = [];
+  if (inAppCount > 0) channels.push(`In-App (${inAppCount})`);
+  if (emailCount > 0) channels.push(`Email (${emailCount})`);
+  if (telegramCount > 0) channels.push(`Telegram (${telegramCount})`);
+
+  if (channels.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'No contacts have an email, NariShield account, or linked Telegram yet. Add their email in Contacts for instant alerts.',
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    inAppCount,
+    emailCount,
+    telegramCount,
+    message: `Live location sent via ${channels.join(' · ')}.`,
+  });
+});
+
+// ── Direct In-App Alerts Routes (Strictly scoped to recipient's explicit trusted relationships) ──
+app.get('/api/alerts/incoming', protect, (req: AuthRequest, res: Response) => {
+  const me = req.user!;
+  const alerts = Array.from(inAppAlertsById.values())
+    .filter((a) => {
+      if (a.recipientUserId !== me.id) return false;
+      // Re-verify sender still explicitly has `me` as a trusted contact (instant privacy revoke on delete/edit)
+      for (const c of contactsById.values()) {
+        if (c.userId === a.senderUserId && contactMatchesUser(c, me)) {
+          return true;
+        }
+      }
+      return false;
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 50)
+    .map(sanitizeInAppAlert);
+
+  const unreadCount = alerts.filter((a) => !a.read).length;
+  const activeSosCount = alerts.filter((a) => a.kind === 'sos' && a.status === 'active').length;
+
+  return res.status(200).json({
+    success: true,
+    count: alerts.length,
+    unreadCount,
+    activeSosCount,
+    alerts,
+  });
+});
+
+app.patch('/api/alerts/incoming/:id/read', protect, (req: AuthRequest, res: Response) => {
+  const me = req.user!;
+  const alert = inAppAlertsById.get(req.params.id);
+  if (!alert || alert.recipientUserId !== me.id) {
+    return res.status(404).json({ success: false, message: 'Alert not found.' });
+  }
+  let stillTrusted = false;
+  for (const c of contactsById.values()) {
+    if (c.userId === alert.senderUserId && contactMatchesUser(c, me)) {
+      stillTrusted = true;
+      break;
+    }
+  }
+  if (!stillTrusted) {
+    return res.status(404).json({ success: false, message: 'Alert not found.' });
+  }
+  alert.read = true;
+  saveStore();
+  return res.status(200).json({ success: true, alert: sanitizeInAppAlert(alert) });
+});
+
+app.post('/api/alerts/incoming/read-all', protect, (req: AuthRequest, res: Response) => {
+  const me = req.user!;
+  const trustedSenderIds = new Set<string>();
+  for (const c of contactsById.values()) {
+    if (contactMatchesUser(c, me)) trustedSenderIds.add(c.userId);
+  }
+  let changed = false;
+  for (const alert of inAppAlertsById.values()) {
+    if (alert.recipientUserId === me.id && trustedSenderIds.has(alert.senderUserId) && !alert.read) {
+      alert.read = true;
+      changed = true;
+    }
+  }
+  if (changed) saveStore();
+  return res.status(200).json({ success: true });
+});
+
 // ── Auth Routes ──────────────────────────────────────────────────────────────
 app.post('/api/auth/register', async (req: Request, res: Response) => {
   try {
+    if (isRateLimited('register', getClientIp(req), 15, 15 * 60 * 1000)) {
+      return res.status(429).json({ success: false, message: 'Too many registration attempts. Please try again later.' });
+    }
     const name = cleanText(req.body?.name, 50);
     const email = cleanText(req.body?.email, 120).toLowerCase();
     const phone = cleanText(req.body?.phone, 20).replace(/[\s-]/g, '');
@@ -1108,7 +2152,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       return res.status(409).json({ success: false, message: 'An account with this email already exists.' });
     }
     for (const existing of usersById.values()) {
-      if (existing.phone === phone) {
+      if (existing.phone && (existing.phone === phone || phonesMatch(existing.phone, phone))) {
         return res.status(409).json({ success: false, message: 'An account with this phone number already exists.' });
       }
     }
@@ -1121,6 +2165,11 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       email,
       phone,
       passwordHash,
+      authProvider: 'local',
+      googleId: null,
+      tokenVersion: 0,
+      resetPasswordTokenHash: null,
+      resetPasswordExpiresAt: null,
       role: 'user',
       isVerified: false,
       countdownSeconds: 5,
@@ -1136,7 +2185,7 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     usersByEmail.set(user.email, user.id);
     saveStore();
 
-    const token = generateToken(user.id);
+    const token = generateToken(user);
     return res.status(201).json({
       success: true,
       message: 'Account created successfully.',
@@ -1153,6 +2202,10 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     const email = cleanText(req.body?.email, 120).toLowerCase();
     const password = isString(req.body?.password) ? req.body.password : '';
 
+    if (isRateLimited('login', `${getClientIp(req)}:${email}`, 12, 15 * 60 * 1000)) {
+      return res.status(429).json({ success: false, message: 'Too many sign-in attempts. Please wait a few minutes.' });
+    }
+
     if (!email || !password) {
       return res.status(400).json({ success: false, message: 'Please provide both email and password.' });
     }
@@ -1163,12 +2216,19 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
     }
 
+    if (!user.passwordHash) {
+      return res.status(401).json({
+        success: false,
+        message: 'This account uses Google Sign-In. Continue with Google, or use Forgot password to add a password.',
+      });
+    }
+
     const isMatch = await bcrypt.compare(password, user.passwordHash);
     if (!isMatch) {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
     }
 
-    const token = generateToken(user.id);
+    const token = generateToken(user);
     return res.status(200).json({
       success: true,
       message: 'Signed in successfully.',
@@ -1177,6 +2237,284 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     });
   } catch {
     return res.status(500).json({ success: false, message: 'Server error during sign in.' });
+  }
+});
+
+app.post('/api/auth/google', async (req: Request, res: Response) => {
+  try {
+    if (isRateLimited('google', getClientIp(req), 20, 15 * 60 * 1000)) {
+      return res.status(429).json({ success: false, message: 'Too many sign-in attempts. Please try again shortly.' });
+    }
+    if (!firebaseAdminAuth || !firebaseProjectId) {
+      return res.status(503).json({
+        success: false,
+        message: 'Google Sign-In is not configured on the server yet.',
+      });
+    }
+
+    const idToken = isString(req.body?.idToken) ? req.body.idToken.trim() : '';
+    if (!idToken || idToken.length > 8192) {
+      return res.status(400).json({ success: false, message: 'Valid Google sign-in token is required.' });
+    }
+
+    let decoded: VerifiedFirebaseIdentity;
+    try {
+      decoded = await firebaseAdminAuth.verifyIdToken(idToken);
+    } catch (verifyErr) {
+      const errCode =
+        typeof verifyErr === 'object' && verifyErr !== null && 'code' in verifyErr
+          ? String((verifyErr as { code: unknown }).code)
+          : '';
+      const errMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+      console.warn('Firebase verifyIdToken failed:', errCode || 'unknown', errMsg.slice(0, 220));
+
+      // Fallback strictly verifies RS256 signature against Google's x509 certs (handles minor iat clock skew)
+      try {
+        decoded = await verifyFirebaseIdTokenWithCerts(idToken, firebaseProjectId);
+      } catch (fallbackErr) {
+        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+        console.warn('Fallback cert verification failed:', fbMsg.slice(0, 220));
+
+        if (errCode === 'auth/id-token-expired' || /expired/i.test(fbMsg)) {
+          return res.status(401).json({
+            success: false,
+            message: 'Your Google sign-in session expired. Please click Continue with Google again.',
+          });
+        }
+        if (/audience|issuer/i.test(errMsg) || /audience|issuer/i.test(fbMsg)) {
+          return res.status(401).json({
+            success: false,
+            message: 'Google sign-in project mismatch detected. Please verify Firebase configuration.',
+          });
+        }
+        if (/certificate|fetch|network|timeout/i.test(errMsg) || /certificate|fetch|abort/i.test(fbMsg)) {
+          return res.status(503).json({
+            success: false,
+            message: 'Could not reach Google verification servers right now. Please try again.',
+          });
+        }
+        return res.status(401).json({
+          success: false,
+          message: 'Google sign-in could not be verified. Please try again.',
+        });
+      }
+    }
+
+    const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
+    if (!email || !EMAIL_RE.test(email) || decoded.email_verified !== true) {
+      return res.status(401).json({
+        success: false,
+        message: 'Your Google account must have a verified email address.',
+      });
+    }
+
+    const googleUid = decoded.uid;
+    let user: UserRecord | undefined;
+    for (const candidate of usersById.values()) {
+      if (candidate.googleId === googleUid) {
+        user = candidate;
+        break;
+      }
+    }
+    if (!user) {
+      const existingId = usersByEmail.get(email);
+      if (existingId) {
+        user = usersById.get(existingId);
+      }
+    }
+
+    const now = new Date().toISOString();
+    let isNewUser = false;
+
+    if (user) {
+      // Prevent pre-registration email squatting: when a verified Google identity claims
+      // a previously unverified local account, clear any squatted password and revoke prior sessions.
+      if (!user.isVerified && !user.googleId) {
+        user.passwordHash = '';
+        user.authProvider = 'google';
+        user.resetPasswordTokenHash = null;
+        user.resetPasswordExpiresAt = null;
+        user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+      }
+      user.googleId = googleUid;
+      user.isVerified = true;
+      user.updatedAt = now;
+      saveStore();
+    } else {
+      isNewUser = true;
+      const rawName =
+        typeof decoded.name === 'string' && decoded.name.trim().length >= 2
+          ? decoded.name.trim()
+          : email.split('@')[0].replace(/[._-]+/g, ' ');
+      const safeName = rawName.slice(0, 50).padEnd(2, 'U');
+
+      user = {
+        id: crypto.randomUUID(),
+        name: safeName,
+        email,
+        phone: '',
+        passwordHash: '',
+        authProvider: 'google',
+        googleId: googleUid,
+        tokenVersion: 0,
+        resetPasswordTokenHash: null,
+        resetPasswordExpiresAt: null,
+        role: 'user',
+        isVerified: true,
+        countdownSeconds: 5,
+        soundAlert: true,
+        shakeDetect: true,
+        dropDetect: true,
+        motionSensitivity: 'balanced',
+        createdAt: now,
+        updatedAt: now,
+      };
+      usersById.set(user.id, user);
+      usersByEmail.set(user.email, user.id);
+      saveStore();
+    }
+
+    const token = generateToken(user);
+    return res.status(isNewUser ? 201 : 200).json({
+      success: true,
+      isNewUser,
+      message: isNewUser ? 'Account created with Google.' : 'Signed in with Google.',
+      token,
+      user: sanitizeUser(user),
+    });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Server error during Google sign in.' });
+  }
+});
+
+app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+  try {
+    const email = cleanText(req.body?.email, 120).toLowerCase();
+    if (isRateLimited('forgot', `${getClientIp(req)}:${email}`, 5, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many reset requests. Please wait 15 minutes before trying again.',
+      });
+    }
+    if (!EMAIL_RE.test(email)) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
+    }
+
+    const emailConfigured = isEmailConfigured();
+    const userId = usersByEmail.get(email);
+    const user = userId ? usersById.get(userId) : undefined;
+
+    if (!emailConfigured) {
+      return res.status(200).json({
+        success: true,
+        emailConfigured: false,
+        message:
+          'Password reset emails are not active yet. Add RESEND_API_KEY and EMAIL_FROM in server environment settings to send reset links. You can also continue with Google to sign in without a password.',
+      });
+    }
+
+    if (user) {
+      const rawToken = crypto.randomBytes(32).toString('base64url');
+      user.resetPasswordTokenHash = sha256Hex(rawToken);
+      user.resetPasswordExpiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS).toISOString();
+      user.updatedAt = new Date().toISOString();
+      saveStore();
+
+      const resetUrl = `${resolveAppOrigin(req)}/?resetToken=${encodeURIComponent(rawToken)}`;
+      await sendPasswordResetEmail(user.email, user.name, resetUrl);
+    }
+
+    return res.status(200).json({
+      success: true,
+      emailConfigured: true,
+      message: 'If an account matches that email, a password reset link has been sent. Please check your inbox and spam folder.',
+    });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Could not process password reset request.' });
+  }
+});
+
+app.get('/api/auth/reset-password/verify', (req: Request, res: Response) => {
+  const token = isString(req.query?.token) ? req.query.token.trim() : '';
+  if (!RESET_TOKEN_RE.test(token)) {
+    return res.status(200).json({ success: false, valid: false, message: 'Invalid or expired reset link.' });
+  }
+
+  const incomingHash = sha256Hex(token);
+  let matched: UserRecord | undefined;
+  for (const candidate of usersById.values()) {
+    if (candidate.resetPasswordTokenHash && safeEqualString(candidate.resetPasswordTokenHash, incomingHash)) {
+      matched = candidate;
+      break;
+    }
+  }
+
+  if (
+    !matched ||
+    !matched.resetPasswordExpiresAt ||
+    new Date(matched.resetPasswordExpiresAt).getTime() <= Date.now()
+  ) {
+    return res.status(200).json({
+      success: false,
+      valid: false,
+      message: 'This reset link is invalid or has expired. Please request a new one.',
+    });
+  }
+
+  return res.status(200).json({ success: true, valid: true });
+});
+
+app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
+  try {
+    if (isRateLimited('reset', getClientIp(req), 10, 15 * 60 * 1000)) {
+      return res.status(429).json({ success: false, message: 'Too many reset attempts. Please try again later.' });
+    }
+
+    const token = isString(req.body?.token) ? req.body.token.trim() : '';
+    const newPassword = isString(req.body?.newPassword) ? req.body.newPassword : '';
+
+    if (!RESET_TOKEN_RE.test(token)) {
+      return res.status(400).json({ success: false, message: 'This reset link is invalid or has expired.' });
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({ success: false, message: 'New password must be between 6 and 128 characters.' });
+    }
+
+    const incomingHash = sha256Hex(token);
+    let user: UserRecord | undefined;
+    for (const candidate of usersById.values()) {
+      if (candidate.resetPasswordTokenHash && safeEqualString(candidate.resetPasswordTokenHash, incomingHash)) {
+        user = candidate;
+        break;
+      }
+    }
+
+    if (!user || !user.resetPasswordExpiresAt || new Date(user.resetPasswordExpiresAt).getTime() <= Date.now()) {
+      if (user) {
+        user.resetPasswordTokenHash = null;
+        user.resetPasswordExpiresAt = null;
+        user.updatedAt = new Date().toISOString();
+        saveStore();
+      }
+      return res.status(400).json({
+        success: false,
+        message: 'This reset link is invalid or has expired. Please request a new one.',
+      });
+    }
+
+    user.passwordHash = await bcrypt.hash(newPassword, 10);
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    user.resetPasswordTokenHash = null;
+    user.resetPasswordExpiresAt = null;
+    user.updatedAt = new Date().toISOString();
+    saveStore();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Your password has been reset. You can now sign in with your new password.',
+    });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Failed to reset password.' });
   }
 });
 
@@ -1201,13 +2539,16 @@ app.put('/api/auth/profile', protect, (req: AuthRequest, res: Response) => {
   if (name.length < 2) {
     return res.status(400).json({ success: false, message: 'Full name must be at least 2 characters.' });
   }
-  if (!PHONE_RE.test(phone)) {
+  const allowEmptyPhone = !user.phone && phone === '';
+  if (!allowEmptyPhone && !PHONE_RE.test(phone)) {
     return res.status(400).json({ success: false, message: 'Please provide a valid phone number (7–15 digits).' });
   }
 
-  for (const existing of usersById.values()) {
-    if (existing.id !== user.id && existing.phone === phone) {
-      return res.status(409).json({ success: false, message: 'This phone number is already used by another account.' });
+  if (phone) {
+    for (const existing of usersById.values()) {
+      if (existing.id !== user.id && existing.phone && (existing.phone === phone || phonesMatch(existing.phone, phone))) {
+        return res.status(409).json({ success: false, message: 'This phone number is already used by another account.' });
+      }
     }
   }
 
@@ -1244,22 +2585,32 @@ app.put('/api/auth/password', protect, async (req: AuthRequest, res: Response) =
     const currentPassword = isString(req.body?.currentPassword) ? req.body.currentPassword : '';
     const newPassword = isString(req.body?.newPassword) ? req.body.newPassword : '';
 
-    if (!currentPassword || !newPassword) {
-      return res.status(400).json({ success: false, message: 'Current and new passwords are required.' });
-    }
-    if (newPassword.length < 6 || newPassword.length > 128) {
+    if (!newPassword || newPassword.length < 6 || newPassword.length > 128) {
       return res.status(400).json({ success: false, message: 'New password must be between 6 and 128 characters.' });
     }
 
-    const isMatch = await bcrypt.compare(currentPassword, user.passwordHash);
-    if (!isMatch) {
-      return res.status(401).json({ success: false, message: 'Current password is incorrect.' });
+    if (user.passwordHash) {
+      if (!currentPassword) {
+        return res.status(400).json({ success: false, message: 'Current and new passwords are required.' });
+      }
+      const isMatch = await bcrypt.compare(currentPassword, user.passwordHash);
+      if (!isMatch) {
+        return res.status(401).json({ success: false, message: 'Current password is incorrect.' });
+      }
     }
 
     user.passwordHash = await bcrypt.hash(newPassword, 10);
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    user.resetPasswordTokenHash = null;
+    user.resetPasswordExpiresAt = null;
     user.updatedAt = new Date().toISOString();
     saveStore();
-    return res.status(200).json({ success: true, message: 'Password updated successfully.' });
+    return res.status(200).json({
+      success: true,
+      message: 'Password updated successfully.',
+      token: generateToken(user),
+      user: sanitizeUser(user),
+    });
   } catch {
     return res.status(500).json({ success: false, message: 'Failed to update password.' });
   }
@@ -1282,6 +2633,7 @@ app.get('/api/contacts', protect, (req: AuthRequest, res: Response) => {
 app.post('/api/contacts', protect, (req: AuthRequest, res: Response) => {
   const name = cleanText(req.body?.name, 50);
   const phone = cleanText(req.body?.phone, 20).replace(/[\s-]/g, '');
+  const rawEmail = req.body?.email !== undefined ? cleanText(req.body.email, 120).toLowerCase() : '';
   const relationship = cleanText(req.body?.relationship, 30);
 
   if (name.length < 2) {
@@ -1290,8 +2642,19 @@ app.post('/api/contacts', protect, (req: AuthRequest, res: Response) => {
   if (!PHONE_RE.test(phone)) {
     return res.status(400).json({ success: false, message: 'Enter a valid phone number (7–15 digits).' });
   }
+  if (rawEmail && !EMAIL_RE.test(rawEmail)) {
+    return res.status(400).json({ success: false, message: 'Enter a valid email address or leave it blank.' });
+  }
   if (!relationship) {
     return res.status(400).json({ success: false, message: 'Please select or enter a relationship.' });
+  }
+
+  const existingContacts = Array.from(contactsById.values()).filter((c) => c.userId === req.user!.id);
+  if (existingContacts.length >= 25) {
+    return res.status(400).json({ success: false, message: 'You can save up to 25 trusted contacts per account.' });
+  }
+  if (existingContacts.some((c) => phonesMatch(c.phone, phone))) {
+    return res.status(409).json({ success: false, message: 'A contact with this phone number is already in your list.' });
   }
 
   const now = new Date().toISOString();
@@ -1300,6 +2663,7 @@ app.post('/api/contacts', protect, (req: AuthRequest, res: Response) => {
     userId: req.user!.id,
     name,
     phone,
+    email: rawEmail || null,
     relationship,
     telegramStatus: 'not_connected',
     createdAt: now,
@@ -1321,6 +2685,8 @@ app.put('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
   const name = req.body?.name !== undefined ? cleanText(req.body.name, 50) : contact.name;
   const phone =
     req.body?.phone !== undefined ? cleanText(req.body.phone, 20).replace(/[\s-]/g, '') : contact.phone;
+  const rawEmail =
+    req.body?.email !== undefined ? cleanText(req.body.email, 120).toLowerCase() : (contact.email ?? '');
   const relationship =
     req.body?.relationship !== undefined ? cleanText(req.body.relationship, 30) : contact.relationship;
 
@@ -1330,13 +2696,38 @@ app.put('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
   if (!PHONE_RE.test(phone)) {
     return res.status(400).json({ success: false, message: 'Enter a valid phone number (7–15 digits).' });
   }
+  if (rawEmail && !EMAIL_RE.test(rawEmail)) {
+    return res.status(400).json({ success: false, message: 'Enter a valid email address or leave it blank.' });
+  }
   if (!relationship) {
     return res.status(400).json({ success: false, message: 'Relationship is required.' });
   }
 
+  const phoneChangedToDifferentPerson = !phonesMatch(contact.phone, phone);
+  if (phoneChangedToDifferentPerson) {
+    for (const other of contactsById.values()) {
+      if (other.userId === req.user!.id && other.id !== contact.id && phonesMatch(other.phone, phone)) {
+        return res.status(409).json({ success: false, message: 'Another contact already uses this phone number.' });
+      }
+    }
+  }
+
   contact.name = name;
   contact.phone = phone;
+  contact.email = rawEmail || null;
   contact.relationship = relationship;
+  // If the phone number was replaced with a different person's number, unlink Telegram
+  // so SOS alerts are never accidentally routed to the previous person.
+  if (phoneChangedToDifferentPerson && (contact.telegramChatId || contact.telegramStatus === 'waiting')) {
+    delete contact.telegramChatId;
+    contact.telegramStatus = 'not_connected';
+    contact.telegramDisplayName = null;
+    contact.telegramUsername = null;
+    contact.telegramConnectedAt = null;
+    contact.telegramLinkTokenHash = null;
+    contact.telegramLinkExpiresAt = null;
+    contact.telegramError = 'Phone number changed — reconnect Telegram for the new number.';
+  }
   contact.updatedAt = new Date().toISOString();
   saveStore();
 
@@ -1350,7 +2741,7 @@ app.post('/api/contacts/:id/telegram/link', protect, async (req: AuthRequest, re
     return res.status(404).json({ success: false, message: 'Contact not found.' });
   }
 
-  const botInfo = await fetchTelegramBotInfo();
+  const botInfo = await fetchTelegramBotInfo(true);
   if (!botInfo.configured || !botInfo.tokenValid || !botInfo.botUsername) {
     return res.status(400).json({
       success: false,
@@ -1388,12 +2779,19 @@ app.get('/api/contacts/:id/telegram/status', protect, async (req: AuthRequest, r
     return res.status(404).json({ success: false, message: 'Contact not found.' });
   }
 
+  const force = req.query.force === '1' || req.query.force === 'true';
   expireStaleWaitingLink(contact);
 
+  let webhookActive = false;
+  let webhookUrl: string | null = null;
+  let webhookLastError: string | null = null;
   if (contact.telegramStatus === 'waiting') {
-    const botInfo = await fetchTelegramBotInfo();
+    const botInfo = await fetchTelegramBotInfo(force);
+    webhookActive = botInfo.webhookActive;
+    webhookUrl = botInfo.webhookUrl;
+    webhookLastError = botInfo.webhookLastError;
     if (botInfo.configured && botInfo.tokenValid && !botInfo.webhookActive) {
-      await syncTelegramLinksFromUpdates();
+      await syncTelegramLinksFromUpdates(force);
     }
     expireStaleWaitingLink(contact);
   }
@@ -1401,6 +2799,10 @@ app.get('/api/contacts/:id/telegram/status', protect, async (req: AuthRequest, r
   return res.status(200).json({
     success: true,
     contact: sanitizeContact(contact),
+    webhookActive,
+    webhookUrl,
+    webhookLastError,
+    pollError: lastTelegramPollError,
   });
 });
 
@@ -1462,19 +2864,18 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
     }
   }
 
-  const latRaw = Number(req.body?.latitude);
-  const lngRaw = Number(req.body?.longitude);
-  const accRaw = Number(req.body?.accuracy);
-  const hasCoords =
-    req.body?.latitude != null &&
-    req.body?.longitude != null &&
-    Number.isFinite(latRaw) &&
-    Number.isFinite(lngRaw) &&
-    Math.abs(latRaw) <= 90 &&
-    Math.abs(lngRaw) <= 180;
+  // Burst protection even if active events are resolved/deleted rapidly
+  if (isRateLimited('sos', userId, 10, 10 * 60 * 1000)) {
+    return res.status(429).json({
+      success: false,
+      message: 'Too many SOS alerts sent recently. Please wait a few minutes before sending another.',
+    });
+  }
 
-  const validAccuracy =
-    req.body?.accuracy != null && Number.isFinite(accRaw) && accRaw >= 0 ? Math.round(accRaw) : null;
+  const latParsed = parseFiniteCoord(req.body?.latitude, 90);
+  const lngParsed = parseFiniteCoord(req.body?.longitude, 180);
+  const hasCoords = latParsed !== null && lngParsed !== null;
+  const validAccuracy = hasCoords ? parseAccuracyMeters(req.body?.accuracy) : null;
 
   const triggerRaw = req.body?.triggerSource;
   const triggerSource: TriggerSource =
@@ -1484,61 +2885,128 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
   const now = new Date(nowMs).toISOString();
 
   const location: SosEventRecord['location'] = {
-    latitude: hasCoords ? latRaw : null,
-    longitude: hasCoords ? lngRaw : null,
+    latitude: hasCoords ? latParsed : null,
+    longitude: hasCoords ? lngParsed : null,
     accuracy: hasCoords ? validAccuracy : null,
     available: hasCoords,
     updatedAt: hasCoords ? now : undefined,
   };
 
-  // Automatic delivery: free Telegram Bot API (for contacts with telegramChatId)
-  // plus optional Twilio SMS when Twilio credentials are configured.
+  // Automatic delivery in parallel across:
+  // 1) Direct In-App Alert (instant for any contact matching a NariShield user by email or phone)
+  // 2) Email Alert via Resend (for any contact with an email address)
+  // 3) Free Telegram Bot API (for contacts with telegramChatId linked)
+  // 4) Optional Twilio SMS (when configured)
   // Records honest per-contact status; falls back to 'mock' (manual SMS/WhatsApp) otherwise.
+  const eventId = crypto.randomUUID();
   const userContacts = Array.from(contactsById.values()).filter((c) => c.userId === userId);
   const smsBody = formatSmsBody(req.user!.name, note, triggerSource, location);
+  const emailReady = isEmailConfigured();
   const telegramReady = isTelegramConfigured();
   const twilioReady = isTwilioConfigured();
 
   const perContactResults = await Promise.all(
     userContacts.map(async (c): Promise<NotificationAttempt[]> => {
       const attempts: NotificationAttempt[] = [];
+      const matchedUser = findMatchingUserForContact(c);
 
-      if (telegramReady && c.telegramChatId && c.telegramStatus === 'connected') {
-        const tgOutcome = await dispatchTelegramMessage(c.telegramChatId, smsBody, location);
+      if (matchedUser) {
+        const alertRecord: InAppAlertRecord = {
+          id: crypto.randomUUID(),
+          recipientUserId: matchedUser.id,
+          senderUserId: userId,
+          senderName: req.user!.name,
+          relationship: c.relationship,
+          kind: 'sos',
+          sosEventId: eventId,
+          status: 'active',
+          triggerSource,
+          note,
+          location,
+          read: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        inAppAlertsById.set(alertRecord.id, alertRecord);
         attempts.push({
           contactName: c.name,
           contactPhone: c.phone,
+          contactEmail: c.email ?? null,
           relationship: c.relationship,
-          provider: 'telegram',
-          status: tgOutcome.status,
-          errorDetail: tgOutcome.errorDetail,
+          provider: 'inapp',
+          status: 'sent',
+          errorDetail: null,
           attemptedAt: new Date().toISOString(),
         });
+      }
+
+      const channelPromises: Promise<NotificationAttempt>[] = [];
+
+      if (emailReady && c.email) {
+        channelPromises.push(
+          sendAlertEmail({
+            toEmail: c.email,
+            contactName: c.name,
+            senderName: req.user!.name,
+            kind: 'sos',
+            triggerSource,
+            note,
+            location,
+          }).then((emailOutcome) => ({
+            contactName: c.name,
+            contactPhone: c.phone,
+            contactEmail: c.email ?? null,
+            relationship: c.relationship,
+            provider: 'email' as const,
+            status: emailOutcome.status,
+            errorDetail: emailOutcome.errorDetail,
+            attemptedAt: new Date().toISOString(),
+          }))
+        );
+      }
+
+      if (telegramReady && c.telegramChatId && c.telegramStatus === 'connected') {
+        channelPromises.push(
+          dispatchTelegramMessage(c.telegramChatId, smsBody, location).then((tgOutcome) => ({
+            contactName: c.name,
+            contactPhone: c.phone,
+            contactEmail: c.email ?? null,
+            relationship: c.relationship,
+            provider: 'telegram' as const,
+            status: tgOutcome.status,
+            errorDetail: tgOutcome.errorDetail,
+            attemptedAt: new Date().toISOString(),
+          }))
+        );
       }
 
       if (twilioReady) {
-        const twOutcome = await dispatchSms(c.phone, smsBody);
-        attempts.push({
-          contactName: c.name,
-          contactPhone: c.phone,
-          relationship: c.relationship,
-          provider: twOutcome.provider,
-          status: twOutcome.status,
-          errorDetail: twOutcome.errorDetail,
-          attemptedAt: new Date().toISOString(),
-        });
+        channelPromises.push(
+          dispatchSms(c.phone, smsBody).then((twOutcome) => ({
+            contactName: c.name,
+            contactPhone: c.phone,
+            contactEmail: c.email ?? null,
+            relationship: c.relationship,
+            provider: twOutcome.provider,
+            status: twOutcome.status,
+            errorDetail: twOutcome.errorDetail,
+            attemptedAt: new Date().toISOString(),
+          }))
+        );
       }
+
+      const asyncResults = await Promise.all(channelPromises);
+      attempts.push(...asyncResults);
 
       if (attempts.length === 0) {
         attempts.push({
           contactName: c.name,
           contactPhone: c.phone,
+          contactEmail: c.email ?? null,
           relationship: c.relationship,
           provider: 'mock',
           status: 'sent',
-          errorDetail: telegramReady
-            ? 'No Telegram Chat ID linked — send via SMS or WhatsApp below.'
-            : 'No automatic alert channel configured — send via SMS or WhatsApp below.',
+          errorDetail: 'No instant channel configured — add their email in Contacts, or send via SMS/WhatsApp below.',
           attemptedAt: new Date().toISOString(),
         });
       }
@@ -1550,7 +3018,7 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
   const deliveryResults: NotificationAttempt[] = perContactResults.flat();
 
   const event: SosEventRecord = {
-    id: crypto.randomUUID(),
+    id: eventId,
     userId,
     status: 'active',
     triggerSource,
@@ -1568,6 +3036,7 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
   return res.status(201).json({
     success: true,
     message: 'SOS event recorded.',
+    emailConfigured: emailReady,
     smsConfigured: twilioReady,
     telegramConfigured: telegramReady,
     event,
@@ -1584,45 +3053,103 @@ app.patch('/api/sos/:id/location', protect, async (req: AuthRequest, res: Respon
     return res.status(409).json({ success: false, message: 'Only active SOS events receive live location updates.' });
   }
 
-  const lat = Number(req.body?.latitude);
-  const lng = Number(req.body?.longitude);
-  const accRaw = Number(req.body?.accuracy);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+  const lat = parseFiniteCoord(req.body?.latitude, 90);
+  const lng = parseFiniteCoord(req.body?.longitude, 180);
+  if (lat === null || lng === null) {
     return res.status(400).json({ success: false, message: 'Valid latitude and longitude are required.' });
   }
 
-  const wasUnavailable = !event.location.available;
-  const now = new Date().toISOString();
+  const prevLoc = event.location;
+  const wasUnavailable = !prevLoc.available;
+  const nextAccuracy = parseAccuracyMeters(req.body?.accuracy);
+  const movedMeters =
+    prevLoc.available && prevLoc.latitude != null && prevLoc.longitude != null
+      ? haversineMeters(prevLoc.latitude, prevLoc.longitude, lat, lng)
+      : 0;
+  const accuracyImproved =
+    prevLoc.accuracy != null &&
+    nextAccuracy != null &&
+    prevLoc.accuracy - nextAccuracy >= 50 &&
+    nextAccuracy < prevLoc.accuracy * 0.6;
+
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   event.location = {
     latitude: lat,
     longitude: lng,
-    accuracy: Number.isFinite(accRaw) && accRaw >= 0 ? Math.round(accRaw) : null,
+    accuracy: nextAccuracy,
     available: true,
     updatedAt: now,
   };
   event.updatedAt = now;
+
+  // Update any direct In-App SOS alerts live in real time
+  for (const a of inAppAlertsById.values()) {
+    if (a.sosEventId === event.id && a.senderUserId === req.user!.id) {
+      a.location = event.location;
+      a.updatedAt = now;
+    }
+  }
   saveStore();
 
-  // If the initial SOS fired before GPS locked, send a one-time follow-up
-  // location update + map pin via Telegram as soon as coordinates arrive.
-  if (wasUnavailable && isTelegramConfigured()) {
+  // If initial SOS fired without GPS, also send a one-time follow-up email with coordinates
+  if (wasUnavailable && isEmailConfigured()) {
+    const emailContacts = Array.from(contactsById.values()).filter(
+      (c) => c.userId === req.user!.id && Boolean(c.email)
+    );
+    if (emailContacts.length > 0) {
+      void Promise.allSettled(
+        emailContacts.map((c) =>
+          sendAlertEmail({
+            toEmail: c.email!,
+            contactName: c.name,
+            senderName: req.user!.name,
+            kind: 'location_update',
+            location: event.location,
+          })
+        )
+      );
+    }
+  }
+
+  // Dispatch Telegram updates asynchronously so the client GPS stream stays instant.
+  // - If initial SOS fired without GPS: send full message + map pin immediately.
+  // - Otherwise, if GPS accuracy significantly sharpened or the user moved >= 50m
+  //   (throttled to every 15s, or immediately on dramatic accuracy jump), push a fast sendLocation pin.
+  if (isTelegramConfigured()) {
     const linkedContacts = Array.from(contactsById.values()).filter(
       (c) => c.userId === req.user!.id && Boolean(c.telegramChatId) && c.telegramStatus === 'connected'
     );
     if (linkedContacts.length > 0) {
-      const latFixed = lat.toFixed(6);
-      const lngFixed = lng.toFixed(6);
-      const accSuffix = event.location.accuracy != null ? ` (±${event.location.accuracy}m)` : '';
-      const followUp = [
-        `LOCATION UPDATE for active SOS from ${req.user!.name}:`,
-        `Live location: https://www.google.com/maps?q=${latFixed},${lngFixed}`,
-        `Coords: ${latFixed}, ${lngFixed}${accSuffix}`,
-        'Sent automatically via NariShield.',
-      ].join('\n');
+      if (wasUnavailable) {
+        lastLivePinPushByEvent.set(event.id, nowMs);
+        const latFixed = lat.toFixed(6);
+        const lngFixed = lng.toFixed(6);
+        const accSuffix = event.location.accuracy != null ? ` (±${event.location.accuracy}m)` : '';
+        const followUp = [
+          `LOCATION UPDATE for active SOS from ${req.user!.name}:`,
+          `Live location: https://www.google.com/maps?q=${latFixed},${lngFixed}`,
+          `Coords: ${latFixed}, ${lngFixed}${accSuffix}`,
+          'Sent automatically via NariShield.',
+        ].join('\n');
 
-      await Promise.all(
-        linkedContacts.map((c) => dispatchTelegramMessage(c.telegramChatId!, followUp, event.location))
-      );
+        void Promise.allSettled(
+          linkedContacts.map((c) => dispatchTelegramMessage(c.telegramChatId!, followUp, event.location))
+        );
+      } else if (accuracyImproved || movedMeters >= 50) {
+        const lastPush = lastLivePinPushByEvent.get(event.id) ?? 0;
+        const dramaticAccuracyJump =
+          prevLoc.accuracy != null &&
+          nextAccuracy != null &&
+          prevLoc.accuracy >= 1000 &&
+          nextAccuracy < 500;
+        if (dramaticAccuracyJump || nowMs - lastPush >= 15000) {
+          lastLivePinPushByEvent.set(event.id, nowMs);
+          void Promise.allSettled(
+            linkedContacts.map((c) => dispatchTelegramLocationOnly(c.telegramChatId!, { latitude: lat, longitude: lng }))
+          );
+        }
+      }
     }
   }
 
@@ -1637,6 +3164,64 @@ app.get('/api/sos/history', protect, (req: AuthRequest, res: Response) => {
     .slice(0, 50);
 
   return res.status(200).json({ success: true, count: events.length, events });
+});
+
+app.delete('/api/sos/history', protect, (req: AuthRequest, res: Response) => {
+  const userId = req.user!.id;
+  const deletedIds = new Set<string>();
+
+  for (const [id, event] of sosEventsById.entries()) {
+    if (event.userId === userId) {
+      sosEventsById.delete(id);
+      lastLivePinPushByEvent.delete(id);
+      deletedIds.add(id);
+    }
+  }
+
+  let removedAlerts = 0;
+  if (deletedIds.size > 0) {
+    for (const [alertId, alert] of inAppAlertsById.entries()) {
+      if (alert.senderUserId === userId && alert.sosEventId && deletedIds.has(alert.sosEventId)) {
+        inAppAlertsById.delete(alertId);
+        removedAlerts += 1;
+      }
+    }
+    saveStore();
+  }
+
+  return res.status(200).json({
+    success: true,
+    deletedCount: deletedIds.size,
+    removedAlerts,
+    message:
+      deletedIds.size === 0
+        ? 'SOS history is already empty.'
+        : `Cleared ${deletedIds.size} SOS event${deletedIds.size === 1 ? '' : 's'}.`,
+  });
+});
+
+app.delete('/api/sos/:id', protect, (req: AuthRequest, res: Response) => {
+  const userId = req.user!.id;
+  const id = req.params.id;
+  const event = sosEventsById.get(id);
+  if (!event || event.userId !== userId) {
+    return res.status(404).json({ success: false, message: 'SOS event not found.' });
+  }
+
+  sosEventsById.delete(id);
+  lastLivePinPushByEvent.delete(id);
+
+  for (const [alertId, alert] of inAppAlertsById.entries()) {
+    if (alert.senderUserId === userId && alert.sosEventId === id) {
+      inAppAlertsById.delete(alertId);
+    }
+  }
+  saveStore();
+
+  return res.status(200).json({
+    success: true,
+    message: 'SOS event deleted.',
+  });
 });
 
 app.patch('/api/sos/:id/resolve', protect, (req: AuthRequest, res: Response) => {
@@ -1658,6 +3243,14 @@ app.patch('/api/sos/:id/resolve', protect, (req: AuthRequest, res: Response) => 
   event.status = nextStatus;
   event.resolvedAt = now;
   event.updatedAt = now;
+
+  // Keep recipient's direct In-App SOS alert status synced in real time
+  for (const a of inAppAlertsById.values()) {
+    if (a.sosEventId === event.id && a.senderUserId === req.user!.id) {
+      a.status = 'resolved';
+      a.updatedAt = now;
+    }
+  }
   saveStore();
 
   return res.status(200).json({
@@ -1671,18 +3264,11 @@ app.patch('/api/sos/:id/resolve', protect, (req: AuthRequest, res: Response) => 
 // Always returns HTTP 200 with configured: false when API key is missing,
 // fixing the original bug where HTTP 503 caused the frontend to skip its fallback screen.
 app.get('/api/police/nearby', protect, async (req: Request, res: Response) => {
-  const lat = Number(req.query.lat);
-  const lng = Number(req.query.lng);
+  const lat = parseFiniteCoord(req.query.lat, 90);
+  const lng = parseFiniteCoord(req.query.lng, 180);
   const radiusRaw = Number(req.query.radius ?? 5000);
 
-  if (
-    req.query.lat === undefined ||
-    req.query.lng === undefined ||
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lng) ||
-    Math.abs(lat) > 90 ||
-    Math.abs(lng) > 180
-  ) {
+  if (lat === null || lng === null) {
     return res.status(400).json({
       success: false,
       message: 'Valid lat and lng query parameters are required.',
@@ -1769,9 +3355,12 @@ app.use('/api/*', (req: Request, res: Response) => {
 });
 
 // Global JSON error handler
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof SyntaxError && (err.status === 400 || err.type === 'entity.parse.failed')) {
+    return res.status(400).json({ success: false, message: 'Invalid JSON request body.' });
+  }
   console.error('Unhandled server error:', err.message);
-  res.status(500).json({ success: false, message: 'Internal server error.' });
+  return res.status(500).json({ success: false, message: 'Internal server error.' });
 });
 
 // ── Vite dev middleware or production static assets ──────────────────────────
@@ -1782,7 +3371,7 @@ async function start() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1795,6 +3384,9 @@ async function start() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`NariShield running on http://0.0.0.0:${PORT}`);
+    if (isTelegramConfigured()) {
+      void fetchTelegramBotInfo(true);
+    }
   });
 }
 

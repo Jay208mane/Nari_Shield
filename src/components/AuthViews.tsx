@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { ArrowLeft, ShieldAlert, MapPin, Users, PhoneCall, Eye, EyeOff } from 'lucide-react';
+import { useState, useEffect, type FormEvent } from 'react';
+import { ArrowLeft, ShieldAlert, MapPin, Users, PhoneCall, Eye, EyeOff, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { BrandMark } from './ui/BrandMark';
 import { PWAInstallButton } from './ui/PWAInstallButton';
@@ -9,7 +9,32 @@ import heroImage from '../assets/images/narishield_hero_safety_1798018324252.jpg
 interface AuthViewsProps {
   view: AuthView;
   onChangeView: (view: AuthView) => void;
+  resetToken: string;
+  onResetTokenConsumed: () => void;
   onNotify: (tone: 'success' | 'error' | 'info', text: string) => void;
+}
+
+function GoogleMark() {
+  return (
+    <svg className="h-4.5 w-4.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+      />
+    </svg>
+  );
 }
 
 const FEATURES = [
@@ -35,9 +60,17 @@ const FEATURES = [
   },
 ];
 
-export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
-  const { login, register } = useAuth();
+export function AuthViews({
+  view,
+  onChangeView,
+  resetToken,
+  onResetTokenConsumed,
+  onNotify,
+}: AuthViewsProps) {
+  const { login, loginWithGoogle, register, requestPasswordReset, verifyResetToken, resetPassword } = useAuth();
   const [heroError, setHeroError] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [googleError, setGoogleError] = useState('');
 
   // Login state
   const [loginEmail, setLoginEmail] = useState('');
@@ -55,6 +88,75 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
   const [showRegPw, setShowRegPw] = useState(false);
   const [regErrors, setRegErrors] = useState<Record<string, string>>({});
   const [regBusy, setRegBusy] = useState(false);
+
+  // Forgot password state
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotBusy, setForgotBusy] = useState(false);
+  const [forgotError, setForgotError] = useState('');
+  const [forgotResult, setForgotResult] = useState<{ emailConfigured: boolean; message: string } | null>(null);
+
+  // Reset password state
+  const [resetCheckState, setResetCheckState] = useState<'checking' | 'valid' | 'invalid'>('checking');
+  const [resetInvalidMsg, setResetInvalidMsg] = useState('');
+  const [resetNewPw, setResetNewPw] = useState('');
+  const [resetConfirmPw, setResetConfirmPw] = useState('');
+  const [showResetPw, setShowResetPw] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState('');
+
+  useEffect(() => {
+    setGoogleError('');
+  }, [view]);
+
+  useEffect(() => {
+    if (view !== 'reset') return;
+    if (!resetToken) {
+      setResetCheckState('invalid');
+      setResetInvalidMsg('No reset token found. Request a fresh password reset link.');
+      return;
+    }
+    let cancelled = false;
+    setResetCheckState('checking');
+    void verifyResetToken(resetToken)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.valid) {
+          setResetCheckState('valid');
+        } else {
+          setResetCheckState('invalid');
+          setResetInvalidMsg(res.message || 'This reset link is invalid or has expired.');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setResetCheckState('invalid');
+        setResetInvalidMsg('Could not verify reset link right now. Please try again.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [view, resetToken, verifyResetToken]);
+
+  const handleGoogleSignIn = async () => {
+    setGoogleError('');
+    setLoginErrors((prev) => ({ ...prev, form: undefined }));
+    setRegErrors((prev) => ({ ...prev, form: '' }));
+    setGoogleBusy(true);
+    try {
+      const { isNewUser } = await loginWithGoogle();
+      onNotify(
+        'success',
+        isNewUser
+          ? 'Welcome to NariShield! Add your phone number and trusted contacts.'
+          : 'Signed in with Google.'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed. Please try again.';
+      setGoogleError(msg);
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
 
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
@@ -101,6 +203,52 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
       setRegErrors({ form: msg });
     } finally {
       setRegBusy(false);
+    }
+  };
+
+  const handleForgotSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setForgotError('');
+    setForgotResult(null);
+    const cleaned = forgotEmail.trim().toLowerCase();
+    if (!cleaned || !/^\S+@\S+\.\S+$/.test(cleaned)) {
+      setForgotError('Enter a valid email address.');
+      return;
+    }
+    setForgotBusy(true);
+    try {
+      const res = await requestPasswordReset(cleaned);
+      setForgotResult(res);
+    } catch (err) {
+      setForgotError(err instanceof Error ? err.message : 'Could not send reset request.');
+    } finally {
+      setForgotBusy(false);
+    }
+  };
+
+  const handleResetSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setResetError('');
+    if (resetNewPw.length < 6) {
+      setResetError('Password must be at least 6 characters.');
+      return;
+    }
+    if (resetNewPw !== resetConfirmPw) {
+      setResetError('Passwords do not match.');
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const msg = await resetPassword(resetToken, resetNewPw);
+      setResetNewPw('');
+      setResetConfirmPw('');
+      onResetTokenConsumed();
+      onNotify('success', msg);
+      onChangeView('login');
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Could not reset password.');
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -229,7 +377,31 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
                     Access your trusted contacts, live location, and emergency alerts.
                   </p>
 
-                  <form onSubmit={handleLogin} noValidate className="mt-6 space-y-4">
+                  <div className="mt-6 space-y-4">
+                    <button
+                      type="button"
+                      onClick={() => void handleGoogleSignIn()}
+                      disabled={googleBusy || loginBusy}
+                      className="flex min-h-[48px] w-full items-center justify-center gap-3 rounded-xl border border-line bg-canvas px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60"
+                    >
+                      <GoogleMark />
+                      {googleBusy ? 'Connecting to Google...' : 'Continue with Google'}
+                    </button>
+
+                    {googleError && (
+                      <p role="alert" className="text-xs font-medium text-signal">
+                        {googleError}
+                      </p>
+                    )}
+
+                    <div className="flex items-center gap-3">
+                      <span className="h-px flex-1 bg-line" />
+                      <span className="text-xs font-medium text-muted">or sign in with email</span>
+                      <span className="h-px flex-1 bg-line" />
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleLogin} noValidate className="mt-4 space-y-4">
                     <div>
                       <label htmlFor="login-email" className="mb-1.5 block text-xs font-semibold text-ink">
                         Email address
@@ -254,9 +426,23 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
                     </div>
 
                     <div>
-                      <label htmlFor="login-password" className="mb-1.5 block text-xs font-semibold text-ink">
-                        Password
-                      </label>
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <label htmlFor="login-password" className="block text-xs font-semibold text-ink">
+                          Password
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForgotEmail(loginEmail.trim());
+                            setForgotError('');
+                            setForgotResult(null);
+                            onChangeView('forgot');
+                          }}
+                          className="text-xs font-semibold text-plum hover:underline"
+                        >
+                          Forgot password?
+                        </button>
+                      </div>
                       <div className="relative">
                         <input
                           id="login-password"
@@ -293,22 +479,26 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
                       >
                         <p className="font-semibold">{loginErrors.form}</p>
                         <p className="mt-1 text-ink/75">
-                          If this account was created in your earlier MongoDB backend or before persistent storage was enabled, register it once using{' '}
+                          Forgot your password? Use{' '}
                           <button
                             type="button"
-                            onClick={() => onChangeView('register')}
+                            onClick={() => {
+                              setForgotEmail(loginEmail.trim());
+                              setForgotResult(null);
+                              onChangeView('forgot');
+                            }}
                             className="font-semibold text-plum underline"
                           >
-                            Create an account
+                            Forgot password
                           </button>{' '}
-                          and it will stay saved across restarts.
+                          or sign in with Google above.
                         </p>
                       </div>
                     )}
 
                     <button
                       type="submit"
-                      disabled={loginBusy}
+                      disabled={loginBusy || googleBusy}
                       className="min-h-[48px] w-full rounded-xl bg-plum px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-plum-hover disabled:opacity-60"
                     >
                       {loginBusy ? 'Signing in...' : 'Sign In'}
@@ -348,7 +538,31 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
                     Set up your personal profile in under a minute.
                   </p>
 
-                  <form onSubmit={handleRegister} noValidate className="mt-6 space-y-4">
+                  <div className="mt-6 space-y-4">
+                    <button
+                      type="button"
+                      onClick={() => void handleGoogleSignIn()}
+                      disabled={googleBusy || regBusy}
+                      className="flex min-h-[48px] w-full items-center justify-center gap-3 rounded-xl border border-line bg-canvas px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60"
+                    >
+                      <GoogleMark />
+                      {googleBusy ? 'Connecting to Google...' : 'Sign up with Google'}
+                    </button>
+
+                    {googleError && (
+                      <p role="alert" className="text-xs font-medium text-signal">
+                        {googleError}
+                      </p>
+                    )}
+
+                    <div className="flex items-center gap-3">
+                      <span className="h-px flex-1 bg-line" />
+                      <span className="text-xs font-medium text-muted">or create with email</span>
+                      <span className="h-px flex-1 bg-line" />
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleRegister} noValidate className="mt-4 space-y-4">
                     <div>
                       <label htmlFor="reg-name" className="mb-1.5 block text-xs font-semibold text-ink">
                         Full name
@@ -483,7 +697,7 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
 
                     <button
                       type="submit"
-                      disabled={regBusy}
+                      disabled={regBusy || googleBusy}
                       className="min-h-[48px] w-full rounded-xl bg-plum px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-plum-hover disabled:opacity-60"
                     >
                       {regBusy ? 'Creating account...' : 'Create Account'}
@@ -500,6 +714,207 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
                       Sign in
                     </button>
                   </p>
+                </div>
+              </div>
+            )}
+
+            {view === 'forgot' && (
+              <div className="mx-auto w-full max-w-md lg:mx-0">
+                <button
+                  type="button"
+                  onClick={() => onChangeView('login')}
+                  className="mb-6 inline-flex min-h-[40px] items-center gap-2 text-sm font-medium text-muted transition-colors hover:text-ink"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  Back to sign in
+                </button>
+
+                <div className="rounded-2xl border border-line bg-surface p-6 sm:p-8">
+                  <h1 className="font-display text-2xl font-bold tracking-tight text-ink">
+                    Reset your password
+                  </h1>
+                  <p className="mt-1.5 text-sm text-muted">
+                    Enter your account email and we will send a secure reset link.
+                  </p>
+
+                  <form onSubmit={handleForgotSubmit} noValidate className="mt-6 space-y-4">
+                    <div>
+                      <label htmlFor="forgot-email" className="mb-1.5 block text-xs font-semibold text-ink">
+                        Email address
+                      </label>
+                      <input
+                        id="forgot-email"
+                        type="email"
+                        autoComplete="email"
+                        value={forgotEmail}
+                        onChange={(e) => {
+                          setForgotEmail(e.target.value);
+                          setForgotError('');
+                        }}
+                        placeholder="you@example.com"
+                        className={`min-h-[46px] w-full rounded-xl border bg-canvas px-4 text-sm text-ink placeholder:text-muted/60 focus:border-plum focus:bg-surface ${
+                          forgotError ? 'border-signal' : 'border-line'
+                        }`}
+                      />
+                      {forgotError && <p className="mt-1 text-xs font-medium text-signal">{forgotError}</p>}
+                    </div>
+
+                    {forgotResult && (
+                      <div
+                        role="status"
+                        className={`rounded-xl border px-4 py-3 text-xs leading-relaxed ${
+                          forgotResult.emailConfigured
+                            ? 'border-safe/30 bg-safe-soft text-ink'
+                            : 'border-caution/30 bg-caution-soft text-ink'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2">
+                          {forgotResult.emailConfigured && (
+                            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-safe" />
+                          )}
+                          <p>{forgotResult.message}</p>
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={forgotBusy}
+                      className="min-h-[48px] w-full rounded-xl bg-plum px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-plum-hover disabled:opacity-60"
+                    >
+                      {forgotBusy ? 'Sending link...' : 'Send Reset Link'}
+                    </button>
+                  </form>
+
+                  <div className="mt-5 space-y-3 border-t border-line pt-5">
+                    <p className="text-center text-xs text-muted">
+                      Prefer never to remember a password?
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void handleGoogleSignIn()}
+                      disabled={googleBusy}
+                      className="flex min-h-[44px] w-full items-center justify-center gap-3 rounded-xl border border-line bg-canvas px-4 py-2 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60"
+                    >
+                      <GoogleMark />
+                      {googleBusy ? 'Connecting to Google...' : 'Continue with Google'}
+                    </button>
+                    {googleError && (
+                      <p role="alert" className="text-xs font-medium text-signal">
+                        {googleError}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {view === 'reset' && (
+              <div className="mx-auto w-full max-w-md lg:mx-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetTokenConsumed();
+                    onChangeView('login');
+                  }}
+                  className="mb-6 inline-flex min-h-[40px] items-center gap-2 text-sm font-medium text-muted transition-colors hover:text-ink"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  Back to sign in
+                </button>
+
+                <div className="rounded-2xl border border-line bg-surface p-6 sm:p-8">
+                  <h1 className="font-display text-2xl font-bold tracking-tight text-ink">
+                    Choose a new password
+                  </h1>
+                  <p className="mt-1.5 text-sm text-muted">
+                    Set a strong password of at least 6 characters for your account.
+                  </p>
+
+                  {resetCheckState === 'checking' && (
+                    <p className="mt-6 text-sm text-muted">Verifying your reset link...</p>
+                  )}
+
+                  {resetCheckState === 'invalid' && (
+                    <div className="mt-6 space-y-4">
+                      <div
+                        role="alert"
+                        className="rounded-xl border border-signal/30 bg-signal-soft px-4 py-3 text-xs leading-relaxed text-signal"
+                      >
+                        {resetInvalidMsg}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onResetTokenConsumed();
+                          onChangeView('forgot');
+                        }}
+                        className="min-h-[46px] w-full rounded-xl bg-plum px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-plum-hover"
+                      >
+                        Request a New Link
+                      </button>
+                    </div>
+                  )}
+
+                  {resetCheckState === 'valid' && (
+                    <form onSubmit={handleResetSubmit} noValidate className="mt-6 space-y-4">
+                      <div>
+                        <label htmlFor="reset-pw" className="mb-1.5 block text-xs font-semibold text-ink">
+                          New password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="reset-pw"
+                            type={showResetPw ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={resetNewPw}
+                            onChange={(e) => {
+                              setResetNewPw(e.target.value);
+                              setResetError('');
+                            }}
+                            placeholder="Min. 6 characters"
+                            className="min-h-[46px] w-full rounded-xl border border-line bg-canvas px-4 pr-11 text-sm text-ink placeholder:text-muted/60 focus:border-plum focus:bg-surface"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowResetPw((v) => !v)}
+                            aria-label={showResetPw ? 'Hide password' : 'Show password'}
+                            className="absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg text-muted hover:text-ink"
+                          >
+                            {showResetPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor="reset-confirm" className="mb-1.5 block text-xs font-semibold text-ink">
+                          Confirm new password
+                        </label>
+                        <input
+                          id="reset-confirm"
+                          type={showResetPw ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={resetConfirmPw}
+                          onChange={(e) => {
+                            setResetConfirmPw(e.target.value);
+                            setResetError('');
+                          }}
+                          placeholder="Repeat new password"
+                          className="min-h-[46px] w-full rounded-xl border border-line bg-canvas px-4 text-sm text-ink placeholder:text-muted/60 focus:border-plum focus:bg-surface"
+                        />
+                      </div>
+
+                      {resetError && <p className="text-xs font-medium text-signal">{resetError}</p>}
+
+                      <button
+                        type="submit"
+                        disabled={resetBusy}
+                        className="min-h-[48px] w-full rounded-xl bg-plum px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-plum-hover disabled:opacity-60"
+                      >
+                        {resetBusy ? 'Resetting password...' : 'Save New Password'}
+                      </button>
+                    </form>
+                  )}
                 </div>
               </div>
             )}

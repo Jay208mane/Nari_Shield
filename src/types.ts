@@ -1,13 +1,14 @@
 export type ViewId =
   | 'home'
   | 'sos'
+  | 'alerts'
   | 'contacts'
   | 'location'
   | 'police'
   | 'history'
   | 'profile';
 
-export type AuthView = 'welcome' | 'login' | 'register';
+export type AuthView = 'welcome' | 'login' | 'register' | 'forgot' | 'reset';
 
 export type MotionSensitivity = 'low' | 'balanced' | 'high';
 
@@ -18,6 +19,9 @@ export interface User {
   phone: string;
   role: 'user' | 'admin';
   isVerified: boolean;
+  authProvider?: 'local' | 'google';
+  hasPassword?: boolean;
+  googleLinked?: boolean;
   countdownSeconds: 3 | 5 | 10;
   soundAlert: boolean;
   shakeDetect: boolean;
@@ -34,6 +38,8 @@ export interface EmergencyContact {
   userId: string;
   name: string;
   phone: string;
+  email?: string | null;
+  inAppLinked?: boolean;
   relationship: string;
   telegramStatus: TelegramConnectionStatus;
   telegramDisplayName?: string | null;
@@ -57,11 +63,33 @@ export interface TelegramLinkResponse {
 export interface NotificationAttempt {
   contactName: string;
   contactPhone?: string;
+  contactEmail?: string | null;
   relationship: string;
-  provider: 'telegram' | 'twilio' | 'mock';
+  provider: 'inapp' | 'email' | 'telegram' | 'twilio' | 'mock';
   status: 'sent' | 'failed';
   errorDetail?: string | null;
   attemptedAt: string;
+}
+
+export interface InAppAlert {
+  id: string;
+  senderName: string;
+  relationship: string;
+  kind: 'sos' | 'location';
+  sosEventId?: string | null;
+  status: 'active' | 'resolved';
+  triggerSource: 'manual' | 'shake' | 'drop';
+  note: string;
+  location: {
+    latitude: number | null;
+    longitude: number | null;
+    accuracy: number | null;
+    available: boolean;
+    updatedAt?: string;
+  };
+  read: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TelegramStatusInfo {
@@ -71,6 +99,9 @@ export interface TelegramStatusInfo {
   botName: string | null;
   webhookConfigured: boolean;
   webhookActive: boolean;
+  webhookUrl?: string | null;
+  webhookLastError?: string | null;
+  pendingUpdateCount?: number;
   error: string | null;
 }
 

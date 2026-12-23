@@ -34,6 +34,8 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
 
   if (!user) return null;
 
+  const hasPassword = user?.hasPassword !== false;
+
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
     setProfileErr('');
@@ -42,7 +44,8 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
       return;
     }
     const cleanPhone = phone.trim().replace(/[\s-]/g, '');
-    if (!/^\+?[0-9]{7,15}$/.test(cleanPhone)) {
+    const allowEmptyPhone = !user?.phone && cleanPhone === '';
+    if (!allowEmptyPhone && !/^\+?[0-9]{7,15}$/.test(cleanPhone)) {
       setProfileErr('Enter a valid phone number (7–15 digits).');
       return;
     }
@@ -68,8 +71,12 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setPwErr('');
-    if (!currentPassword || !newPassword) {
+    if (hasPassword && !currentPassword) {
       setPwErr('Enter both your current and new password.');
+      return;
+    }
+    if (!newPassword) {
+      setPwErr('Enter your new password.');
       return;
     }
     if (newPassword.length < 6) {
@@ -82,11 +89,11 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
     }
     setPwBusy(true);
     try {
-      await changePassword(currentPassword, newPassword);
+      await changePassword(hasPassword ? currentPassword : '', newPassword);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      onNotify('success', 'Password updated.');
+      onNotify('success', hasPassword ? 'Password updated.' : 'Backup password saved.');
     } catch (err) {
       setPwErr(err instanceof Error ? err.message : 'Could not update password.');
     } finally {
@@ -121,10 +128,17 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
         <div className="min-w-0">
           <h2 className="truncate font-display text-xl font-bold text-ink">{user.name}</h2>
           <p className="truncate text-sm text-muted">
-            {user.email} · Joined {new Date(user.createdAt).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}
+            {user.email} · {user.googleLinked ? 'Google linked · ' : ''}Joined{' '}
+            {new Date(user.createdAt).toLocaleDateString(undefined, { month: 'short', year: 'numeric' })}
           </p>
         </div>
       </div>
+
+      {!user.phone && (
+        <div className="rounded-2xl border border-caution/30 bg-caution-soft px-4 py-3 text-xs leading-relaxed text-ink">
+          <strong className="font-semibold text-caution">Add your mobile number</strong> below so emergency contacts can reach you quickly after an SOS alert.
+        </div>
+      )}
 
       {/* Install PWA on Any Device */}
       <PWAInstallButton variant="card" />
@@ -264,30 +278,41 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
           </button>
         </form>
 
-        {/* Password Change Form */}
+        {/* Password Change / Set Backup Password Form */}
         <form onSubmit={handlePasswordSubmit} className="space-y-5 rounded-2xl border border-line bg-surface p-6">
-          <h2 className="font-display text-base font-bold text-ink">Change password</h2>
-
           <div>
-            <label htmlFor="pw-current" className="mb-1.5 block text-xs font-semibold text-ink">
-              Current password
-            </label>
-            <input
-              id="pw-current"
-              type="password"
-              autoComplete="current-password"
-              value={currentPassword}
-              onChange={(e) => {
-                setCurrentPassword(e.target.value);
-                setPwErr('');
-              }}
-              className="min-h-[44px] w-full rounded-xl border border-line bg-canvas px-4 text-sm text-ink focus:border-plum focus:bg-surface"
-            />
+            <h2 className="font-display text-base font-bold text-ink">
+              {hasPassword ? 'Change password' : 'Set a backup password'}
+            </h2>
+            {!hasPassword && (
+              <p className="mt-1 text-xs leading-relaxed text-muted">
+                You signed in with Google. Adding a backup password lets you sign in with email and password too.
+              </p>
+            )}
           </div>
+
+          {hasPassword && (
+            <div>
+              <label htmlFor="pw-current" className="mb-1.5 block text-xs font-semibold text-ink">
+                Current password
+              </label>
+              <input
+                id="pw-current"
+                type="password"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(e) => {
+                  setCurrentPassword(e.target.value);
+                  setPwErr('');
+                }}
+                className="min-h-[44px] w-full rounded-xl border border-line bg-canvas px-4 text-sm text-ink focus:border-plum focus:bg-surface"
+              />
+            </div>
+          )}
 
           <div>
             <label htmlFor="pw-new" className="mb-1.5 block text-xs font-semibold text-ink">
-              New password
+              {hasPassword ? 'New password' : 'Password'}
             </label>
             <input
               id="pw-new"
@@ -305,7 +330,7 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
 
           <div>
             <label htmlFor="pw-confirm" className="mb-1.5 block text-xs font-semibold text-ink">
-              Confirm new password
+              Confirm {hasPassword ? 'new ' : ''}password
             </label>
             <input
               id="pw-confirm"
@@ -327,7 +352,7 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
             disabled={pwBusy}
             className="min-h-[46px] w-full rounded-xl border border-line bg-canvas px-5 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-60"
           >
-            {pwBusy ? 'Updating...' : 'Update Password'}
+            {pwBusy ? 'Saving...' : hasPassword ? 'Update Password' : 'Save Backup Password'}
           </button>
         </form>
       </div>
