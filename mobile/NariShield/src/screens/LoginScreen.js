@@ -30,7 +30,7 @@ export default function LoginScreen({ navigation }) {
     try {
       await login(email.trim().toLowerCase(), password);
     } catch (error) {
-      const message = error.response?.data?.message || 'Login failed. Check your connection and try again.';
+      const message = error.userMessage || error.response?.data?.message || 'Login failed. Check your connection and try again.';
       Alert.alert('Login Failed', message);
     } finally {
       setLoading(false);

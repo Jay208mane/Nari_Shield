@@ -42,8 +42,8 @@ export default function RegisterScreen({ navigation }) {
       await register(name.trim(), email.trim().toLowerCase(), phone.trim(), password);
       // If register() resolves without throwing, AuthContext sets user → RootNavigator shows HomeScreen
     } catch (error) {
-      console.log('Register error:', JSON.stringify(error?.response?.data || error?.message));
-      const message = error.response?.data?.message
+      const message = error.userMessage
+        || error.response?.data?.message
         || error.message
         || 'Registration failed. Make sure the backend is running.';
       setApiError(message);

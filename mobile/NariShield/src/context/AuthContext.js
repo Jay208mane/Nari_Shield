@@ -4,6 +4,7 @@ import api from '../config/api';
 
 const AuthContext = createContext();
 const TOKEN_KEY = 'nari_shield_token';
+const USER_KEY = 'nari_shield_user';
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
@@ -15,17 +16,47 @@ export const AuthProvider = ({ children }) => {
     const restoreSession = async () => {
       try {
         const savedToken = await storage.getItem(TOKEN_KEY);
+        const savedUserStr = await storage.getItem(USER_KEY);
+        let cachedUser = null;
+        if (savedUserStr) {
+          try {
+            cachedUser = JSON.parse(savedUserStr);
+          } catch (_) {}
+        }
+
         if (savedToken) {
           api.defaults.headers.common['Authorization'] = `Bearer ${savedToken}`;
-          const response = await api.get('/api/auth/me');
-          if (response.data.success) {
-            setToken(savedToken);
-            setUser(response.data.user);
+          setToken(savedToken);
+
+          // Restore cached user immediately for seamless offline/fast boot
+          if (cachedUser) {
+            setUser(cachedUser);
+          }
+
+          // Validate or refresh session against backend when reachable
+          try {
+            const response = await api.get('/api/auth/me');
+            if (response.data.success && response.data.user) {
+              setUser(response.data.user);
+              storage.setItem(USER_KEY, JSON.stringify(response.data.user)).catch(() => {});
+            }
+          } catch (netErr) {
+            // Only clear the session if the backend explicitly rejected the token (401)
+            if (netErr.response?.status === 401) {
+              setToken(null);
+              setUser(null);
+              delete api.defaults.headers.common['Authorization'];
+              try { await storage.deleteItem(TOKEN_KEY); } catch (_) {}
+              try { await storage.deleteItem(USER_KEY); } catch (_) {}
+            } else {
+              // Network error or timeout: keep cached session alive for offline capability
+              if (__DEV__) {
+                console.log('[AuthContext] Preserving cached session (offline/unreachable backend)');
+              }
+            }
           }
         }
       } catch (error) {
-        // Token expired or backend unreachable — clear and show login
-        try { await storage.deleteItem(TOKEN_KEY); } catch (_) {}
         delete api.defaults.headers.common['Authorization'];
       } finally {
         setLoading(false);
@@ -41,15 +72,16 @@ export const AuthProvider = ({ children }) => {
     });
     const { token: newToken, user: newUser } = response.data;
 
-    // Set state FIRST so navigation triggers immediately
+    // Set state immediately so UI navigates to AppStack
     api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
     setToken(newToken);
-    setUser(newUser); // ← this triggers RootNavigator to show HomeScreen
+    setUser(newUser);
 
-    // Save token in background — don't block navigation on this
+    // Save token and user in storage for persistent / offline session restoration
     storage.setItem(TOKEN_KEY, newToken).catch((e) =>
       console.warn('Token storage failed:', e)
     );
+    storage.setItem(USER_KEY, JSON.stringify(newUser)).catch(() => {});
 
     return response.data;
   };
@@ -59,15 +91,16 @@ export const AuthProvider = ({ children }) => {
     const response = await api.post('/api/auth/login', { email, password });
     const { token: newToken, user: newUser } = response.data;
 
-    // Set state FIRST so navigation triggers immediately
+    // Set state immediately
     api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
     setToken(newToken);
-    setUser(newUser); // ← this triggers RootNavigator to show HomeScreen
+    setUser(newUser);
 
-    // Save token in background
+    // Persist session
     storage.setItem(TOKEN_KEY, newToken).catch((e) =>
       console.warn('Token storage failed:', e)
     );
+    storage.setItem(USER_KEY, JSON.stringify(newUser)).catch(() => {});
 
     return response.data;
   };
@@ -78,6 +111,7 @@ export const AuthProvider = ({ children }) => {
     setToken(null);
     delete api.defaults.headers.common['Authorization'];
     try { await storage.deleteItem(TOKEN_KEY); } catch (_) {}
+    try { await storage.deleteItem(USER_KEY); } catch (_) {}
   };
 
   return (

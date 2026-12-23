@@ -65,8 +65,7 @@ export default function HomeScreen({ navigation }) {
 
   const handleSOS = () => navigation.navigate('SOS');
 
-  const soon = (feature) =>
-    Alert.alert('Coming Soon', `${feature} will be available in a future update.`);
+ 
 
   const locationBadge = () => {
     if (locationStatus === 'checking') return { label: 'Checking…', color: COLORS.warning };
@@ -121,6 +120,13 @@ export default function HomeScreen({ navigation }) {
         <Text style={styles.sectionTitle}>Safety Tools</Text>
 
         <DashCard
+          icon="🆘"
+          title="Emergency Help"
+          subtitle="Police, ambulance, fire, women's safety & more"
+          accent="#FF3D00"
+          onPress={() => navigation.navigate('EmergencyHelp')}
+        />
+        <DashCard
           icon="👥"
           title="Emergency Contacts"
           subtitle="Add and manage trusted contacts"
@@ -155,13 +161,13 @@ export default function HomeScreen({ navigation }) {
           icon="👤"
           title="My Profile"
           subtitle={user?.email || ''}
-          onPress={() => soon('Profile')}
+          onPress={() => navigation.navigate('Profile')}
         />
         <DashCard
           icon="⚙️"
           title="Settings"
           subtitle="Notifications, privacy, and more"
-          onPress={() => soon('Settings')}
+          onPress={() => navigation.navigate('Settings')}
         />
 
         {/* Safety tip */}
