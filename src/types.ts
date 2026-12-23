@@ -27,24 +27,51 @@ export interface User {
   updatedAt: string;
 }
 
+export type TelegramConnectionStatus = 'not_connected' | 'waiting' | 'connected' | 'failed';
+
 export interface EmergencyContact {
   id: string;
   userId: string;
   name: string;
   phone: string;
   relationship: string;
+  telegramStatus: TelegramConnectionStatus;
+  telegramDisplayName?: string | null;
+  telegramUsername?: string | null;
+  telegramConnectedAt?: string | null;
+  telegramLinkExpiresAt?: string | null;
+  telegramError?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TelegramLinkResponse {
+  success: boolean;
+  contact: EmergencyContact;
+  deepLink: string;
+  botUsername: string;
+  expiresAt: string;
+  mode: 'webhook' | 'polling';
 }
 
 export interface NotificationAttempt {
   contactName: string;
   contactPhone?: string;
   relationship: string;
-  provider: 'twilio' | 'mock';
+  provider: 'telegram' | 'twilio' | 'mock';
   status: 'sent' | 'failed';
   errorDetail?: string | null;
   attemptedAt: string;
+}
+
+export interface TelegramStatusInfo {
+  configured: boolean;
+  tokenValid: boolean;
+  botUsername: string | null;
+  botName: string | null;
+  webhookConfigured: boolean;
+  webhookActive: boolean;
+  error: string | null;
 }
 
 export type SosStatus = 'active' | 'resolved' | 'cancelled' | 'false_alarm';

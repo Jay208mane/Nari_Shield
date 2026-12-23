@@ -175,7 +175,16 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
                       </span>
                       <span className="inline-flex items-center gap-1.5">
                         <Bell className="h-3.5 w-3.5 shrink-0" />
-                        {event.notificationAttempts.length} contact{event.notificationAttempts.length === 1 ? '' : 's'} notified
+                        {(() => {
+                          const realSent = event.notificationAttempts.filter(
+                            (a) => (a.provider === 'telegram' || a.provider === 'twilio') && a.status === 'sent'
+                          ).length;
+                          const failed = event.notificationAttempts.filter((a) => a.status === 'failed').length;
+                          if (realSent > 0 && failed > 0) return `${realSent} delivered · ${failed} failed`;
+                          if (realSent > 0) return `${realSent} auto-alert${realSent === 1 ? '' : 's'} delivered`;
+                          if (failed > 0) return `${failed} delivery failure${failed === 1 ? '' : 's'}`;
+                          return `${event.notificationAttempts.length} contact${event.notificationAttempts.length === 1 ? '' : 's'} (manual SMS/WA)`;
+                        })()}
                       </span>
                     </div>
                   </div>
@@ -215,9 +224,28 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
                 </div>
 
                 {event.notificationAttempts.length > 0 && (
-                  <div className="mt-4 border-t border-line pt-3 text-xs text-muted">
-                    Alerted:{' '}
-                    {event.notificationAttempts.map((a) => `${a.contactName} (${a.relationship})`).join(', ')}
+                  <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1.5 border-t border-line pt-3 text-xs text-muted">
+                    {event.notificationAttempts.map((a, idx) => {
+                      const channel =
+                        a.provider === 'telegram' ? 'Telegram' : a.provider === 'twilio' ? 'Twilio' : 'Manual';
+                      const label =
+                        a.status === 'failed'
+                          ? `${a.contactName} (${channel} failed)`
+                          : a.provider === 'mock'
+                            ? `${a.contactName} (manual SMS/WA)`
+                            : `${a.contactName} (${channel} sent)`;
+                      const tone =
+                        a.status === 'failed'
+                          ? 'text-signal'
+                          : a.provider === 'mock'
+                            ? 'text-caution'
+                            : 'text-safe';
+                      return (
+                        <span key={`${a.contactName}-${a.provider}-${idx}`} className={`font-medium ${tone}`}>
+                          {label}
+                        </span>
+                      );
+                    })}
                   </div>
                 )}
               </div>

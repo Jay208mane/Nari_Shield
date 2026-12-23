@@ -24,6 +24,7 @@ interface HomeViewProps {
   events: SosEvent[];
   motionListening: boolean;
   smsConfigured: boolean;
+  telegramConfigured: boolean;
   onEnableMotion: () => void;
   onSimulateMotion: (kind: 'shake' | 'drop') => void;
   onRefreshLocation: () => void;
@@ -45,6 +46,7 @@ export function HomeView({
   events,
   motionListening,
   smsConfigured,
+  telegramConfigured,
   onEnableMotion,
   onSimulateMotion,
   onRefreshLocation,
@@ -52,6 +54,7 @@ export function HomeView({
 }: HomeViewProps) {
   const firstName = user.name.trim().split(/\s+/)[0] || 'there';
   const activeEvent = events.find((e) => e.status === 'active');
+  const telegramLinkedCount = contacts.filter((c) => c.telegramStatus === 'connected').length;
 
   return (
     <div className="space-y-8">
@@ -217,7 +220,13 @@ export function HomeView({
                   ? `${user.shakeDetect ? 'Shake' : ''}${user.shakeDetect && user.dropDetect ? ' & ' : ''}${user.dropDetect ? 'Drop' : ''} detection starts a 5-second countdown automatically (${motionListening ? 'active on this device' : 'tap Enable on mobile sensors'}).`
                   : 'Both shake and drop detection are currently turned off in Profile settings.'}
                 {' · '}
-                {smsConfigured ? 'Direct Twilio SMS ready' : 'Twilio SMS not configured (preview + Messages fallback)'}
+                {telegramConfigured
+                  ? telegramLinkedCount > 0
+                    ? `Free Telegram alerts ready (${telegramLinkedCount}/${contacts.length} linked)`
+                    : 'Telegram bot ready (link contact Chat IDs)'
+                  : smsConfigured
+                    ? 'Direct Twilio SMS ready'
+                    : 'SMS & WhatsApp fallback active (set Telegram bot for free auto-alerts)'}
               </p>
             </div>
           </div>

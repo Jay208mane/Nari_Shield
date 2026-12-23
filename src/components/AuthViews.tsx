@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { ArrowLeft, ShieldAlert, MapPin, Users, PhoneCall, Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { BrandMark } from './ui/BrandMark';
+import { PWAInstallButton } from './ui/PWAInstallButton';
 import type { AuthView } from '../types';
 import heroImage from '../assets/images/narishield_hero_safety_1798018324252.jpg';
 
@@ -141,7 +142,8 @@ export function AuthViews({ view, onChangeView, onNotify }: AuthViewsProps) {
             </a>
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex shrink-0 items-center gap-2">
+            <PWAInstallButton variant="header-icon" />
             <button
               type="button"
               onClick={() => onChangeView(view === 'login' ? 'register' : 'login')}

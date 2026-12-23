@@ -3,6 +3,7 @@ import { LogOut, Volume2, VolumeX, Smartphone } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { getInitials } from '../lib/geo';
 import { ConfirmDialog } from './ui/Modal';
+import { PWAInstallButton } from './ui/PWAInstallButton';
 import type { MotionSensitivity } from '../types';
 
 interface ProfileViewProps {
@@ -124,6 +125,9 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
           </p>
         </div>
       </div>
+
+      {/* Install PWA on Any Device */}
+      <PWAInstallButton variant="card" />
 
       <div className="grid gap-6 lg:grid-cols-2">
         {/* Profile & SOS Settings Form */}

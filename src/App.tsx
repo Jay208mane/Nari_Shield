@@ -19,6 +19,8 @@ import { getCurrentCoords } from './lib/geo';
 import { useMotionTrigger, requestMotionPermission, type MotionTriggerKind } from './hooks/useMotionTrigger';
 import { BrandMark } from './components/ui/BrandMark';
 import { ConfirmDialog } from './components/ui/Modal';
+import { PWAInstallButton } from './components/ui/PWAInstallButton';
+import { OfflineIndicator } from './components/ui/OfflineIndicator';
 import { AuthViews } from './components/AuthViews';
 import { HomeView } from './components/HomeView';
 import { SOSView } from './components/SOSView';
@@ -90,7 +92,10 @@ function ToastStack({
 function NariShieldShell() {
   const { user, logout } = useAuth();
   const [authView, setAuthView] = useState<AuthView>('welcome');
-  const [activeView, setActiveView] = useState<ViewId>('home');
+  const [activeView, setActiveView] = useState<ViewId>(() => {
+    if (typeof window === 'undefined') return 'home';
+    return new URLSearchParams(window.location.search).get('action') === 'sos' ? 'sos' : 'home';
+  });
   const [logoutConfirm, setLogoutConfirm] = useState(false);
 
   const [contacts, setContacts] = useState<EmergencyContact[]>([]);
@@ -106,6 +111,7 @@ function NariShieldShell() {
   const [locError, setLocError] = useState('');
 
   const [smsConfigured, setSmsConfigured] = useState(false);
+  const [telegramConfigured, setTelegramConfigured] = useState(false);
   const [motionArmed, setMotionArmed] = useState(true);
   const [autoTrigger, setAutoTrigger] = useState<MotionTriggerKind | null>(null);
 
@@ -208,8 +214,11 @@ function NariShieldShell() {
     void loadContacts();
     void loadEvents();
     void refreshLocation();
-    void apiRequest<{ smsConfigured?: boolean }>('/api/health')
-      .then((h) => setSmsConfigured(Boolean(h.smsConfigured)))
+    void apiRequest<{ smsConfigured?: boolean; telegramConfigured?: boolean }>('/api/health')
+      .then((h) => {
+        setSmsConfigured(Boolean(h.smsConfigured));
+        setTelegramConfigured(Boolean(h.telegramConfigured));
+      })
       .catch(() => {});
   }, [user, loadContacts, loadEvents, refreshLocation]);
 
@@ -217,6 +226,7 @@ function NariShieldShell() {
     return (
       <>
         <AuthViews view={authView} onChangeView={setAuthView} onNotify={notify} />
+        <OfflineIndicator />
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -269,6 +279,7 @@ function NariShieldShell() {
             <p className="truncate text-sm font-semibold text-ink">{user.name}</p>
             <p className="truncate text-xs text-muted">{user.email}</p>
           </div>
+          <PWAInstallButton variant="sidebar" />
           <button
             type="button"
             onClick={() => setLogoutConfirm(true)}
@@ -291,6 +302,7 @@ function NariShieldShell() {
           NariShield
         </button>
         <div className="flex items-center gap-1">
+          <PWAInstallButton variant="header-icon" />
           <button
             type="button"
             onClick={() => setActiveView('location')}
@@ -326,6 +338,7 @@ function NariShieldShell() {
             events={events}
             motionListening={motionListening}
             smsConfigured={smsConfigured}
+            telegramConfigured={telegramConfigured}
             onEnableMotion={() => void handleEnableMotion()}
             onSimulateMotion={triggerAutoSos}
             onRefreshLocation={() => void refreshLocation()}
@@ -336,7 +349,9 @@ function NariShieldShell() {
           <SOSView
             user={user}
             contacts={contacts}
+            initialCoords={coords}
             smsConfigured={smsConfigured}
+            telegramConfigured={telegramConfigured}
             autoTrigger={autoTrigger}
             onAutoTriggerConsumed={() => setAutoTrigger(null)}
             onEventCreated={(ev) => setEvents((prev) => [ev, ...prev])}
@@ -352,6 +367,7 @@ function NariShieldShell() {
             contacts={contacts}
             loading={contactsLoading}
             error={contactsError}
+            telegramConfigured={telegramConfigured}
             onRefresh={() => void loadContacts()}
             onNotify={notify}
           />
@@ -420,6 +436,7 @@ function NariShieldShell() {
         </div>
       </nav>
 
+      <OfflineIndicator />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
       <ConfirmDialog

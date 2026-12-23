@@ -39,12 +39,22 @@ interface UserRecord {
   updatedAt: string;
 }
 
+type TelegramConnectionStatus = 'not_connected' | 'waiting' | 'connected' | 'failed';
+
 interface ContactRecord {
   id: string;
   userId: string;
   name: string;
   phone: string;
   relationship: string;
+  telegramChatId?: string;
+  telegramStatus?: TelegramConnectionStatus;
+  telegramDisplayName?: string | null;
+  telegramUsername?: string | null;
+  telegramConnectedAt?: string | null;
+  telegramLinkTokenHash?: string | null;
+  telegramLinkExpiresAt?: string | null;
+  telegramError?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -53,7 +63,7 @@ interface NotificationAttempt {
   contactName: string;
   contactPhone: string;
   relationship: string;
-  provider: 'twilio' | 'mock';
+  provider: 'telegram' | 'twilio' | 'mock';
   status: 'sent' | 'failed';
   errorDetail?: string | null;
   attemptedAt: string;
@@ -108,6 +118,9 @@ function loadStore() {
     }
     for (const c of parsed.contacts ?? []) {
       if (c && typeof c.id === 'string' && typeof c.userId === 'string') {
+        if (!c.telegramStatus) {
+          c.telegramStatus = c.telegramChatId ? 'connected' : 'not_connected';
+        }
         contactsById.set(c.id, c);
       }
     }
@@ -190,6 +203,491 @@ function isTwilioConfigured(): boolean {
       cleanEnv('TWILIO_AUTH_TOKEN') &&
       cleanFromNumber()
   );
+}
+
+const TELEGRAM_CHAT_ID_RE = /^-?[0-9]{5,20}$/;
+const TELEGRAM_TOKEN_RE = /^[0-9]{6,12}:[A-Za-z0-9_-]{25,60}$/;
+const TELEGRAM_LINK_TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const TELEGRAM_LINK_TTL_MS = 10 * 60 * 1000;
+
+function isTelegramConfigured(): boolean {
+  return Boolean(cleanEnv('TELEGRAM_BOT_TOKEN'));
+}
+
+function isValidTelegramToken(token: string): boolean {
+  return TELEGRAM_TOKEN_RE.test(token);
+}
+
+function isValidTelegramChatId(chatId: string): boolean {
+  return TELEGRAM_CHAT_ID_RE.test(chatId);
+}
+
+function isTelegramWebhookSecretConfigured(): boolean {
+  return cleanEnv('TELEGRAM_WEBHOOK_SECRET').length >= 16;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function safeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function sanitizeContact(c: ContactRecord) {
+  let status: TelegramConnectionStatus = c.telegramStatus ?? (c.telegramChatId ? 'connected' : 'not_connected');
+  let error = c.telegramError ?? null;
+  if (
+    status === 'waiting' &&
+    c.telegramLinkExpiresAt &&
+    new Date(c.telegramLinkExpiresAt).getTime() <= Date.now()
+  ) {
+    status = 'failed';
+    error = 'Connection link expired. Click Reconnect Telegram to generate a new link.';
+  }
+  return {
+    id: c.id,
+    userId: c.userId,
+    name: c.name,
+    phone: c.phone,
+    relationship: c.relationship,
+    telegramStatus: status,
+    telegramDisplayName: c.telegramDisplayName ?? null,
+    telegramUsername: c.telegramUsername ?? null,
+    telegramConnectedAt: c.telegramConnectedAt ?? null,
+    telegramLinkExpiresAt: status === 'waiting' ? (c.telegramLinkExpiresAt ?? null) : null,
+    telegramError: error,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+  };
+}
+
+function sanitizeTelegramText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/\b\d{6,12}:[A-Za-z0-9_-]{20,}\b/g, '[token]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+function describeTelegramError(status: number, description?: string): string {
+  const safe = sanitizeTelegramText(description);
+  if (status === 401 || /unauthorized/i.test(safe)) {
+    return 'Telegram bot token rejected (HTTP 401). Confirm TELEGRAM_BOT_TOKEN matches the token from @BotFather.';
+  }
+  if (status === 403 || /bot was blocked|can't initiate/i.test(safe)) {
+    return 'This contact has not started the Telegram bot yet or blocked it. Click Reconnect Telegram and tap Start.';
+  }
+  if (status === 400 && /chat not found/i.test(safe)) {
+    return 'Telegram chat is no longer reachable. Click Reconnect Telegram to relink this contact.';
+  }
+  if (status === 429) {
+    return 'Telegram rate limit reached. Please retry in a few seconds.';
+  }
+  return safe
+    ? `Telegram rejected delivery (HTTP ${status}): ${safe}`
+    : `Telegram API rejected delivery (HTTP ${status}).`;
+}
+
+let botInfoCache: {
+  tokenFingerprint: string;
+  expiresAt: number;
+  data: { botUsername: string | null; botName: string | null; webhookActive: boolean; error: string | null };
+} | null = null;
+
+async function fetchTelegramBotInfo(forceRefresh = false): Promise<{
+  configured: boolean;
+  tokenValid: boolean;
+  botUsername: string | null;
+  botName: string | null;
+  webhookConfigured: boolean;
+  webhookActive: boolean;
+  error: string | null;
+}> {
+  const webhookConfigured = isTelegramWebhookSecretConfigured();
+  const token = cleanEnv('TELEGRAM_BOT_TOKEN');
+  if (!token) {
+    return {
+      configured: false,
+      tokenValid: false,
+      botUsername: null,
+      botName: null,
+      webhookConfigured,
+      webhookActive: false,
+      error: null,
+    };
+  }
+  if (!isValidTelegramToken(token)) {
+    return {
+      configured: true,
+      tokenValid: false,
+      botUsername: null,
+      botName: null,
+      webhookConfigured,
+      webhookActive: false,
+      error: 'TELEGRAM_BOT_TOKEN format looks invalid. Copy the exact token from @BotFather (digits, colon, and key).',
+    };
+  }
+
+  const fingerprint = sha256Hex(token).slice(0, 12);
+  if (!forceRefresh && botInfoCache && botInfoCache.tokenFingerprint === fingerprint && botInfoCache.expiresAt > Date.now()) {
+    return { configured: true, tokenValid: true, webhookConfigured, ...botInfoCache.data };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const [meRes, whRes] = await Promise.all([
+      fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, { signal: controller.signal }),
+      fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getWebhookInfo`, { signal: controller.signal }).catch(() => null),
+    ]);
+    const meJson = (await meRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { username?: string; first_name?: string };
+      description?: string;
+    };
+    if (!meRes.ok || !meJson.ok || !meJson.result) {
+      return {
+        configured: true,
+        tokenValid: false,
+        botUsername: null,
+        botName: null,
+        webhookConfigured,
+        webhookActive: false,
+        error: describeTelegramError(meRes.status, meJson.description),
+      };
+    }
+    let webhookActive = false;
+    if (whRes && whRes.ok) {
+      const whJson = (await whRes.json().catch(() => ({}))) as { ok?: boolean; result?: { url?: string } };
+      webhookActive = Boolean(whJson.ok && whJson.result?.url);
+    }
+    const data = {
+      botUsername: typeof meJson.result.username === 'string' ? meJson.result.username : null,
+      botName: typeof meJson.result.first_name === 'string' ? meJson.result.first_name : null,
+      webhookActive,
+      error: null,
+    };
+    botInfoCache = { tokenFingerprint: fingerprint, expiresAt: Date.now() + 2 * 60 * 1000, data };
+    return { configured: true, tokenValid: true, webhookConfigured, ...data };
+  } catch {
+    return {
+      configured: true,
+      tokenValid: true,
+      botUsername: null,
+      botName: null,
+      webhookConfigured,
+      webhookActive: false,
+      error: 'Could not reach api.telegram.org. Check network access and try again.',
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function dispatchTelegramMessage(
+  chatId: string,
+  text: string,
+  coords?: { available: boolean; latitude: number | null; longitude: number | null }
+): Promise<{ status: 'sent' | 'failed'; errorDetail: string | null }> {
+  const token = cleanEnv('TELEGRAM_BOT_TOKEN');
+  if (!token) {
+    return { status: 'failed', errorDetail: 'TELEGRAM_BOT_TOKEN is not configured on the server.' };
+  }
+  if (!isValidTelegramToken(token)) {
+    return { status: 'failed', errorDetail: 'Invalid TELEGRAM_BOT_TOKEN format on server.' };
+  }
+  if (!isValidTelegramChatId(chatId)) {
+    return { status: 'failed', errorDetail: 'Invalid Telegram Chat ID saved for this contact.' };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        disable_web_page_preview: false,
+      }),
+      signal: controller.signal,
+    });
+
+    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!res.ok || !json.ok) {
+      return {
+        status: 'failed',
+        errorDetail: describeTelegramError(res.status, json.description),
+      };
+    }
+
+    // Best-effort native GPS pin attachment when coordinates are available
+    if (
+      coords?.available &&
+      coords.latitude != null &&
+      coords.longitude != null &&
+      Number.isFinite(coords.latitude) &&
+      Number.isFinite(coords.longitude)
+    ) {
+      try {
+        const locController = new AbortController();
+        const locTimeout = setTimeout(() => locController.abort(), 5000);
+        try {
+          await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendLocation`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: chatId,
+              latitude: coords.latitude,
+              longitude: coords.longitude,
+            }),
+            signal: locController.signal,
+          });
+        } finally {
+          clearTimeout(locTimeout);
+        }
+      } catch {
+        // Text message with Maps link already delivered successfully
+      }
+    }
+
+    return { status: 'sent', errorDetail: null };
+  } catch {
+    return {
+      status: 'failed',
+      errorDetail: 'Telegram request timed out or could not be reached.',
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+interface TelegramIncomingChat {
+  id?: number;
+  type?: string;
+  first_name?: string;
+  last_name?: string;
+  title?: string;
+  username?: string;
+}
+
+const processedTelegramUpdateIds = new Set<number>();
+let lastTelegramPollAt = 0;
+let telegramPollInFlight: Promise<void> | null = null;
+
+function formatTelegramChatName(chat: TelegramIncomingChat, fallbackId: string): string {
+  const parts = [chat.first_name, chat.last_name].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  return (chat.title || parts.join(' ') || (chat.username ? `@${chat.username}` : '') || `Telegram User`).slice(0, 60) || fallbackId;
+}
+
+function expireStaleWaitingLink(contact: ContactRecord): boolean {
+  if (
+    contact.telegramStatus === 'waiting' &&
+    contact.telegramLinkExpiresAt &&
+    new Date(contact.telegramLinkExpiresAt).getTime() <= Date.now()
+  ) {
+    contact.telegramStatus = 'failed';
+    contact.telegramLinkTokenHash = null;
+    contact.telegramLinkExpiresAt = null;
+    contact.telegramError = 'Connection link expired before Telegram confirmation. Click Reconnect Telegram to try again.';
+    contact.updatedAt = new Date().toISOString();
+    saveStore();
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Shared validator for `/start <token>` updates received from either the
+ * validated Telegram webhook or the preview polling fallback.
+ * Enforces one-time use, expiration, and cross-contact duplicate protection.
+ */
+async function processTelegramStartCommand(
+  rawText: unknown,
+  chat: TelegramIncomingChat | undefined,
+  replyEnabled = true
+): Promise<{ matched: boolean; connected: boolean; reason?: string }> {
+  if (typeof rawText !== 'string' || !chat || typeof chat.id !== 'number') {
+    return { matched: false, connected: false };
+  }
+  const match = rawText.trim().match(/^\/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]+)$/);
+  if (!match) {
+    return { matched: false, connected: false };
+  }
+
+  const rawToken = match[1];
+  const chatId = String(chat.id);
+  if (!isValidTelegramChatId(chatId)) {
+    return { matched: true, connected: false, reason: 'invalid_chat_id' };
+  }
+
+  if (!TELEGRAM_LINK_TOKEN_RE.test(rawToken)) {
+    if (replyEnabled) {
+      await dispatchTelegramMessage(
+        chatId,
+        'This NariShield linking code looks invalid. Ask your contact to generate a fresh Connect Telegram link.'
+      );
+    }
+    return { matched: true, connected: false, reason: 'invalid_token' };
+  }
+
+  const incomingHash = sha256Hex(rawToken);
+  let target: ContactRecord | undefined;
+  for (const c of contactsById.values()) {
+    if (c.telegramLinkTokenHash && safeEqualString(c.telegramLinkTokenHash, incomingHash)) {
+      target = c;
+      break;
+    }
+  }
+
+  if (!target) {
+    if (replyEnabled) {
+      await dispatchTelegramMessage(
+        chatId,
+        'This NariShield linking link is invalid, expired, or has already been used. Ask your contact to click Reconnect Telegram for a new link.'
+      );
+    }
+    return { matched: true, connected: false, reason: 'token_not_found' };
+  }
+
+  // Enforce expiration (one-time clear on expiry)
+  if (
+    !target.telegramLinkExpiresAt ||
+    new Date(target.telegramLinkExpiresAt).getTime() <= Date.now()
+  ) {
+    target.telegramStatus = 'failed';
+    target.telegramLinkTokenHash = null;
+    target.telegramLinkExpiresAt = null;
+    target.telegramError = 'Connection link expired. Click Reconnect Telegram to generate a new link.';
+    target.updatedAt = new Date().toISOString();
+    saveStore();
+    if (replyEnabled) {
+      await dispatchTelegramMessage(
+        chatId,
+        'This NariShield linking link has expired. Ask your contact to click Reconnect Telegram for a fresh link.'
+      );
+    }
+    return { matched: true, connected: false, reason: 'token_expired' };
+  }
+
+  // Prevent linking the same Telegram account to multiple contacts accidentally
+  let conflictingContact: ContactRecord | undefined;
+  for (const other of contactsById.values()) {
+    if (other.id !== target.id && other.telegramChatId === chatId) {
+      conflictingContact = other;
+      break;
+    }
+  }
+  if (conflictingContact) {
+    target.telegramStatus = 'failed';
+    target.telegramLinkTokenHash = null;
+    target.telegramLinkExpiresAt = null;
+    target.telegramError = 'This Telegram account is already linked to another emergency contact.';
+    target.updatedAt = new Date().toISOString();
+    saveStore();
+    if (replyEnabled) {
+      await dispatchTelegramMessage(
+        chatId,
+        'This Telegram account is already linked to another emergency contact in NariShield. Disconnect that contact first if you want to relink it here.'
+      );
+    }
+    return { matched: true, connected: false, reason: 'duplicate_chat_id' };
+  }
+
+  const previousChatId = target.telegramChatId;
+  const nowIso = new Date().toISOString();
+  const displayName = formatTelegramChatName(chat, chatId);
+  const username = typeof chat.username === 'string' && chat.username.trim() ? chat.username.trim().slice(0, 40) : null;
+
+  target.telegramChatId = chatId;
+  target.telegramStatus = 'connected';
+  target.telegramDisplayName = displayName;
+  target.telegramUsername = username;
+  target.telegramConnectedAt = nowIso;
+  // Consume one-time token immediately
+  target.telegramLinkTokenHash = null;
+  target.telegramLinkExpiresAt = null;
+  target.telegramError = null;
+  target.updatedAt = nowIso;
+  saveStore();
+
+  const owner = usersById.get(target.userId);
+  const ownerName = owner?.name ?? 'your contact';
+
+  if (replyEnabled) {
+    await dispatchTelegramMessage(
+      chatId,
+      `Connected! You are now linked as ${target.name} (${target.relationship}) to receive automatic SOS alerts from ${ownerName} via NariShield.`
+    );
+    // If the contact switched Telegram accounts via Reconnect, notify the previous account cleanly
+    if (previousChatId && previousChatId !== chatId) {
+      await dispatchTelegramMessage(
+        previousChatId,
+        `Notice: NariShield SOS alerts for ${ownerName} (${target.name}) have been moved to a newly linked Telegram account.`
+      );
+    }
+  }
+
+  return { matched: true, connected: true };
+}
+
+/**
+ * Fallback polling sync used when no public Telegram webhook is registered
+ * (for example inside preview/dev environments behind auth proxies).
+ */
+async function syncTelegramLinksFromUpdates(): Promise<void> {
+  const token = cleanEnv('TELEGRAM_BOT_TOKEN');
+  if (!token || !isValidTelegramToken(token)) return;
+  const now = Date.now();
+  if (now - lastTelegramPollAt < 2500) return;
+  if (telegramPollInFlight) return telegramPollInFlight;
+
+  lastTelegramPollAt = now;
+  telegramPollInFlight = (async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?limit=30&allowed_updates=${encodeURIComponent(JSON.stringify(['message']))}`;
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) return;
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        result?: Array<{
+          update_id?: number;
+          message?: { text?: string; chat?: TelegramIncomingChat };
+        }>;
+      };
+      if (!json.ok || !Array.isArray(json.result)) return;
+
+      for (const upd of json.result) {
+        if (typeof upd.update_id === 'number') {
+          if (processedTelegramUpdateIds.has(upd.update_id)) continue;
+          processedTelegramUpdateIds.add(upd.update_id);
+          if (processedTelegramUpdateIds.size > 500) {
+            const first = processedTelegramUpdateIds.values().next().value;
+            if (typeof first === 'number') processedTelegramUpdateIds.delete(first);
+          }
+        }
+        if (upd.message?.text) {
+          await processTelegramStartCommand(upd.message.text, upd.message.chat, true);
+        }
+      }
+    } catch {
+      // Non-fatal fallback polling error
+    } finally {
+      clearTimeout(timeout);
+      telegramPollInFlight = null;
+    }
+  })();
+
+  return telegramPollInFlight;
 }
 
 function formatSmsBody(userName: string, note: string, triggerSource: TriggerSource, loc: SosEventRecord['location']): string {
@@ -436,6 +934,152 @@ app.get('/api/health', (_req, res) => {
     smsConfigured: isTwilioConfigured(),
     smsSidValid: isValidTwilioSid(cleanEnv('TWILIO_ACCOUNT_SID')),
     smsFromValid: isValidFromNumber(cleanFromNumber()),
+    telegramConfigured: isTelegramConfigured(),
+    telegramTokenValid: isValidTelegramToken(cleanEnv('TELEGRAM_BOT_TOKEN')),
+  });
+});
+
+// ── Free Telegram Bot Routes ─────────────────────────────────────────────────
+const lastTelegramTestByUser = new Map<string, number>();
+
+app.get('/api/telegram/status', protect, async (_req: AuthRequest, res: Response) => {
+  const info = await fetchTelegramBotInfo();
+  return res.status(200).json({ success: true, ...info });
+});
+
+// Validated Telegram webhook endpoint (public — authenticated via X-Telegram-Bot-Api-Secret-Token)
+app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
+  const configuredSecret = cleanEnv('TELEGRAM_WEBHOOK_SECRET');
+  if (!configuredSecret || configuredSecret.length < 16) {
+    return res.status(503).json({ success: false, message: 'Telegram webhook secret is not configured.' });
+  }
+  const providedSecret = req.headers['x-telegram-bot-api-secret-token'];
+  if (typeof providedSecret !== 'string' || !safeEqualString(providedSecret, configuredSecret)) {
+    return res.status(401).json({ success: false, message: 'Invalid webhook secret token.' });
+  }
+
+  const update = req.body as {
+    update_id?: number;
+    message?: { text?: string; chat?: TelegramIncomingChat };
+  };
+  if (typeof update?.update_id === 'number') {
+    if (processedTelegramUpdateIds.has(update.update_id)) {
+      return res.status(200).json({ ok: true, duplicate: true });
+    }
+    processedTelegramUpdateIds.add(update.update_id);
+    if (processedTelegramUpdateIds.size > 500) {
+      const first = processedTelegramUpdateIds.values().next().value;
+      if (typeof first === 'number') processedTelegramUpdateIds.delete(first);
+    }
+  }
+
+  try {
+    if (update?.message?.text) {
+      await processTelegramStartCommand(update.message.text, update.message.chat, true);
+    }
+  } catch {
+    // Always acknowledge 200 to Telegram for handled malformed payloads to avoid retry storms
+  }
+  return res.status(200).json({ ok: true });
+});
+
+app.post('/api/telegram/webhook/register', protect, async (req: AuthRequest, res: Response) => {
+  const token = cleanEnv('TELEGRAM_BOT_TOKEN');
+  const secret = cleanEnv('TELEGRAM_WEBHOOK_SECRET');
+  if (!token || !isValidTelegramToken(token)) {
+    return res.status(400).json({ success: false, message: 'Valid TELEGRAM_BOT_TOKEN is required first.' });
+  }
+  if (!secret || secret.length < 16) {
+    return res.status(400).json({
+      success: false,
+      message: 'Set TELEGRAM_WEBHOOK_SECRET (at least 16 characters) in your server environment first.',
+    });
+  }
+
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!host || /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Telegram webhooks require a public HTTPS URL. In local preview, automatic polling fallback handles linking.',
+    });
+  }
+  const webhookUrl = `https://${host}/api/telegram/webhook`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const upstream = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: webhookUrl,
+        secret_token: secret,
+        allowed_updates: ['message'],
+      }),
+      signal: controller.signal,
+    });
+    const json = (await upstream.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!upstream.ok || !json.ok) {
+      return res.status(502).json({
+        success: false,
+        message: describeTelegramError(upstream.status, json.description),
+      });
+    }
+    botInfoCache = null;
+    return res.status(200).json({
+      success: true,
+      webhookUrl,
+      message: 'Telegram webhook registered successfully.',
+    });
+  } catch {
+    return res.status(502).json({ success: false, message: 'Could not reach Telegram API to register webhook.' });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+app.post('/api/telegram/test', protect, async (req: AuthRequest, res: Response) => {
+  const user = req.user!;
+  const contactId = isString(req.body?.contactId) ? req.body.contactId.trim() : '';
+  if (!contactId) {
+    return res.status(400).json({ success: false, message: 'contactId is required.' });
+  }
+  const contact = contactsById.get(contactId);
+  if (!contact || contact.userId !== user.id) {
+    return res.status(404).json({ success: false, message: 'Contact not found.' });
+  }
+  if (!contact.telegramChatId || contact.telegramStatus !== 'connected') {
+    return res.status(400).json({ success: false, message: 'This contact is not connected to Telegram yet.' });
+  }
+  if (!isTelegramConfigured()) {
+    return res.status(400).json({ success: false, message: 'TELEGRAM_BOT_TOKEN is not configured on the server.' });
+  }
+
+  const now = Date.now();
+  const prev = lastTelegramTestByUser.get(user.id) ?? 0;
+  if (now - prev < 5000) {
+    return res.status(429).json({ success: false, message: 'Please wait a few seconds before sending another test alert.' });
+  }
+  lastTelegramTestByUser.set(user.id, now);
+
+  const testBody = [
+    `[TEST] NariShield alert check from ${user.name}.`,
+    `If you received this message, ${contact.name} is linked to receive automatic SOS alerts via Telegram.`,
+    'No emergency action is needed.',
+  ].join('\n');
+
+  const outcome = await dispatchTelegramMessage(contact.telegramChatId, testBody);
+  if (outcome.status === 'failed') {
+    return res.status(200).json({
+      success: false,
+      delivered: false,
+      message: outcome.errorDetail || 'Telegram test message failed.',
+    });
+  }
+  return res.status(200).json({
+    success: true,
+    delivered: true,
+    message: `Test alert delivered to ${contact.name} on Telegram.`,
   });
 });
 
@@ -624,10 +1268,14 @@ app.put('/api/auth/password', protect, async (req: AuthRequest, res: Response) =
 // ── Contacts Routes ──────────────────────────────────────────────────────────
 app.get('/api/contacts', protect, (req: AuthRequest, res: Response) => {
   const userId = req.user!.id;
-  const contacts = Array.from(contactsById.values())
+  const rawContacts = Array.from(contactsById.values())
     .filter((c) => c.userId === userId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+  for (const c of rawContacts) {
+    expireStaleWaitingLink(c);
+  }
+  const contacts = rawContacts.map(sanitizeContact);
   return res.status(200).json({ success: true, count: contacts.length, contacts });
 });
 
@@ -653,13 +1301,14 @@ app.post('/api/contacts', protect, (req: AuthRequest, res: Response) => {
     name,
     phone,
     relationship,
+    telegramStatus: 'not_connected',
     createdAt: now,
     updatedAt: now,
   };
   contactsById.set(contact.id, contact);
   saveStore();
 
-  return res.status(201).json({ success: true, message: 'Contact added.', contact });
+  return res.status(201).json({ success: true, message: 'Contact added.', contact: sanitizeContact(contact) });
 });
 
 app.put('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
@@ -691,7 +1340,93 @@ app.put('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
   contact.updatedAt = new Date().toISOString();
   saveStore();
 
-  return res.status(200).json({ success: true, message: 'Contact updated.', contact });
+  return res.status(200).json({ success: true, message: 'Contact updated.', contact: sanitizeContact(contact) });
+});
+
+// Generate a unique, expiring, one-time Telegram deep-link token for a contact
+app.post('/api/contacts/:id/telegram/link', protect, async (req: AuthRequest, res: Response) => {
+  const contact = contactsById.get(req.params.id);
+  if (!contact || contact.userId !== req.user!.id) {
+    return res.status(404).json({ success: false, message: 'Contact not found.' });
+  }
+
+  const botInfo = await fetchTelegramBotInfo();
+  if (!botInfo.configured || !botInfo.tokenValid || !botInfo.botUsername) {
+    return res.status(400).json({
+      success: false,
+      message: botInfo.error || 'Telegram bot is not configured on the server yet.',
+    });
+  }
+
+  const rawToken = crypto.randomBytes(18).toString('base64url');
+  const expiresAt = new Date(Date.now() + TELEGRAM_LINK_TTL_MS).toISOString();
+
+  // Overwrite any prior pending token so older deep links are immediately invalidated.
+  contact.telegramLinkTokenHash = sha256Hex(rawToken);
+  contact.telegramLinkExpiresAt = expiresAt;
+  contact.telegramStatus = 'waiting';
+  contact.telegramError = null;
+  contact.updatedAt = new Date().toISOString();
+  saveStore();
+
+  const deepLink = `https://t.me/${encodeURIComponent(botInfo.botUsername)}?start=${encodeURIComponent(rawToken)}`;
+
+  return res.status(200).json({
+    success: true,
+    contact: sanitizeContact(contact),
+    deepLink,
+    botUsername: botInfo.botUsername,
+    expiresAt,
+    mode: botInfo.webhookActive ? 'webhook' : 'polling',
+  });
+});
+
+// Poll connection state for a contact (checks expiry and runs fallback getUpdates sync when webhook isn't active)
+app.get('/api/contacts/:id/telegram/status', protect, async (req: AuthRequest, res: Response) => {
+  const contact = contactsById.get(req.params.id);
+  if (!contact || contact.userId !== req.user!.id) {
+    return res.status(404).json({ success: false, message: 'Contact not found.' });
+  }
+
+  expireStaleWaitingLink(contact);
+
+  if (contact.telegramStatus === 'waiting') {
+    const botInfo = await fetchTelegramBotInfo();
+    if (botInfo.configured && botInfo.tokenValid && !botInfo.webhookActive) {
+      await syncTelegramLinksFromUpdates();
+    }
+    expireStaleWaitingLink(contact);
+  }
+
+  return res.status(200).json({
+    success: true,
+    contact: sanitizeContact(contact),
+  });
+});
+
+// Disconnect Telegram from a contact (keeps phone/SMS/WhatsApp untouched)
+app.delete('/api/contacts/:id/telegram', protect, (req: AuthRequest, res: Response) => {
+  const contact = contactsById.get(req.params.id);
+  if (!contact || contact.userId !== req.user!.id) {
+    return res.status(404).json({ success: false, message: 'Contact not found.' });
+  }
+
+  delete contact.telegramChatId;
+  contact.telegramStatus = 'not_connected';
+  contact.telegramDisplayName = null;
+  contact.telegramUsername = null;
+  contact.telegramConnectedAt = null;
+  contact.telegramLinkTokenHash = null;
+  contact.telegramLinkExpiresAt = null;
+  contact.telegramError = null;
+  contact.updatedAt = new Date().toISOString();
+  saveStore();
+
+  return res.status(200).json({
+    success: true,
+    message: 'Telegram disconnected.',
+    contact: sanitizeContact(contact),
+  });
 });
 
 app.delete('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
@@ -756,25 +1491,63 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
     updatedAt: hasCoords ? now : undefined,
   };
 
-  // Automatic direct SMS dispatch via Twilio when configured (no user tap required).
-  // Falls back safely to 'mock' preview mode if Twilio secrets are not set.
+  // Automatic delivery: free Telegram Bot API (for contacts with telegramChatId)
+  // plus optional Twilio SMS when Twilio credentials are configured.
+  // Records honest per-contact status; falls back to 'mock' (manual SMS/WhatsApp) otherwise.
   const userContacts = Array.from(contactsById.values()).filter((c) => c.userId === userId);
   const smsBody = formatSmsBody(req.user!.name, note, triggerSource, location);
+  const telegramReady = isTelegramConfigured();
+  const twilioReady = isTwilioConfigured();
 
-  const deliveryResults = await Promise.all(
-    userContacts.map(async (c): Promise<NotificationAttempt> => {
-      const outcome = await dispatchSms(c.phone, smsBody);
-      return {
-        contactName: c.name,
-        contactPhone: c.phone,
-        relationship: c.relationship,
-        provider: outcome.provider,
-        status: outcome.status,
-        errorDetail: outcome.errorDetail,
-        attemptedAt: new Date().toISOString(),
-      };
+  const perContactResults = await Promise.all(
+    userContacts.map(async (c): Promise<NotificationAttempt[]> => {
+      const attempts: NotificationAttempt[] = [];
+
+      if (telegramReady && c.telegramChatId && c.telegramStatus === 'connected') {
+        const tgOutcome = await dispatchTelegramMessage(c.telegramChatId, smsBody, location);
+        attempts.push({
+          contactName: c.name,
+          contactPhone: c.phone,
+          relationship: c.relationship,
+          provider: 'telegram',
+          status: tgOutcome.status,
+          errorDetail: tgOutcome.errorDetail,
+          attemptedAt: new Date().toISOString(),
+        });
+      }
+
+      if (twilioReady) {
+        const twOutcome = await dispatchSms(c.phone, smsBody);
+        attempts.push({
+          contactName: c.name,
+          contactPhone: c.phone,
+          relationship: c.relationship,
+          provider: twOutcome.provider,
+          status: twOutcome.status,
+          errorDetail: twOutcome.errorDetail,
+          attemptedAt: new Date().toISOString(),
+        });
+      }
+
+      if (attempts.length === 0) {
+        attempts.push({
+          contactName: c.name,
+          contactPhone: c.phone,
+          relationship: c.relationship,
+          provider: 'mock',
+          status: 'sent',
+          errorDetail: telegramReady
+            ? 'No Telegram Chat ID linked — send via SMS or WhatsApp below.'
+            : 'No automatic alert channel configured — send via SMS or WhatsApp below.',
+          attemptedAt: new Date().toISOString(),
+        });
+      }
+
+      return attempts;
     })
   );
+
+  const deliveryResults: NotificationAttempt[] = perContactResults.flat();
 
   const event: SosEventRecord = {
     id: crypto.randomUUID(),
@@ -795,12 +1568,13 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
   return res.status(201).json({
     success: true,
     message: 'SOS event recorded.',
-    smsConfigured: isTwilioConfigured(),
+    smsConfigured: twilioReady,
+    telegramConfigured: telegramReady,
     event,
   });
 });
 
-app.patch('/api/sos/:id/location', protect, (req: AuthRequest, res: Response) => {
+app.patch('/api/sos/:id/location', protect, async (req: AuthRequest, res: Response) => {
   const id = req.params.id;
   const event = sosEventsById.get(id);
   if (!event || event.userId !== req.user!.id) {
@@ -817,6 +1591,7 @@ app.patch('/api/sos/:id/location', protect, (req: AuthRequest, res: Response) =>
     return res.status(400).json({ success: false, message: 'Valid latitude and longitude are required.' });
   }
 
+  const wasUnavailable = !event.location.available;
   const now = new Date().toISOString();
   event.location = {
     latitude: lat,
@@ -827,6 +1602,29 @@ app.patch('/api/sos/:id/location', protect, (req: AuthRequest, res: Response) =>
   };
   event.updatedAt = now;
   saveStore();
+
+  // If the initial SOS fired before GPS locked, send a one-time follow-up
+  // location update + map pin via Telegram as soon as coordinates arrive.
+  if (wasUnavailable && isTelegramConfigured()) {
+    const linkedContacts = Array.from(contactsById.values()).filter(
+      (c) => c.userId === req.user!.id && Boolean(c.telegramChatId) && c.telegramStatus === 'connected'
+    );
+    if (linkedContacts.length > 0) {
+      const latFixed = lat.toFixed(6);
+      const lngFixed = lng.toFixed(6);
+      const accSuffix = event.location.accuracy != null ? ` (±${event.location.accuracy}m)` : '';
+      const followUp = [
+        `LOCATION UPDATE for active SOS from ${req.user!.name}:`,
+        `Live location: https://www.google.com/maps?q=${latFixed},${lngFixed}`,
+        `Coords: ${latFixed}, ${lngFixed}${accSuffix}`,
+        'Sent automatically via NariShield.',
+      ].join('\n');
+
+      await Promise.all(
+        linkedContacts.map((c) => dispatchTelegramMessage(c.telegramChatId!, followUp, event.location))
+      );
+    }
+  }
 
   return res.status(200).json({ success: true, event });
 });

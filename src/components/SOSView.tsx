@@ -13,14 +13,16 @@ import {
   Check,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { formatCoord, getCurrentCoords } from '../lib/geo';
+import { formatCoord, getBestAvailableCoords } from '../lib/geo';
 import { buildSmsHref, buildSosMessage, buildWhatsAppHref, getEventContactPhones } from '../lib/sms';
 import type { EmergencyContact, GeoCoords, SosEvent, User, ViewId } from '../types';
 
 interface SOSViewProps {
   user: User;
   contacts: EmergencyContact[];
+  initialCoords?: GeoCoords | null;
   smsConfigured: boolean;
+  telegramConfigured: boolean;
   autoTrigger?: 'shake' | 'drop' | null;
   onAutoTriggerConsumed?: () => void;
   onEventCreated: (event: SosEvent) => void;
@@ -53,7 +55,9 @@ function playBeep() {
 export function SOSView({
   user,
   contacts,
+  initialCoords = null,
   smsConfigured,
+  telegramConfigured,
   autoTrigger,
   onAutoTriggerConsumed,
   onEventCreated,
@@ -67,15 +71,21 @@ export function SOSView({
   const [duration, setDuration] = useState<number>(user.countdownSeconds);
   const [secondsLeft, setSecondsLeft] = useState<number>(user.countdownSeconds);
   const [note, setNote] = useState('');
-  const [liveCoords, setLiveCoords] = useState<GeoCoords | null>(null);
-  const [locHint, setLocHint] = useState('Acquiring GPS coordinates...');
+  const [liveCoords, setLiveCoords] = useState<GeoCoords | null>(initialCoords);
+  const [locHint, setLocHint] = useState(
+    initialCoords
+      ? `Last GPS locked (±${initialCoords.accuracy != null ? Math.round(initialCoords.accuracy) : '?'}m) — refreshing...`
+      : 'Acquiring GPS coordinates...'
+  );
   const [createdEvent, setCreatedEvent] = useState<SosEvent | null>(null);
   const [liveSyncing, setLiveSyncing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedSms, setCopiedSms] = useState(false);
   const [serverSmsReady, setServerSmsReady] = useState(smsConfigured);
+  const [serverTelegramReady, setServerTelegramReady] = useState(telegramConfigured);
 
-  const coordsRef = useRef<GeoCoords | null>(null);
+  const coordsRef = useRef<GeoCoords | null>(initialCoords);
+  const locPromiseRef = useRef<Promise<GeoCoords | null> | null>(null);
   const noteRef = useRef('');
   const triggerRef = useRef<'manual' | 'shake' | 'drop'>('manual');
   const activeRef = useRef(false);
@@ -101,14 +111,37 @@ export function SOSView({
     setLiveSyncing(false);
   }, []);
 
+  const acquireLocation = useCallback((): Promise<GeoCoords | null> => {
+    const p = getBestAvailableCoords()
+      .then((c) => {
+        if (activeRef.current) {
+          coordsRef.current = c;
+          setLiveCoords(c);
+          setLocHint(`Coordinates locked (±${c.accuracy != null ? Math.round(c.accuracy) : '?'}m)`);
+        }
+        return c;
+      })
+      .catch((err) => {
+        if (activeRef.current && !coordsRef.current) {
+          const msg = err instanceof Error ? err.message : 'Location unavailable';
+          setLocHint(`${msg} — alert will send without coordinates`);
+        }
+        return coordsRef.current;
+      });
+    locPromiseRef.current = p;
+    return p;
+  }, []);
+
   useEffect(() => {
     activeRef.current = true;
+    // Pre-acquire GPS as soon as SOS view opens so coordinates are ready before countdown hits 0
+    void acquireLocation();
     return () => {
       activeRef.current = false;
       stopTimer();
       stopLiveWatch();
     };
-  }, [stopTimer, stopLiveWatch]);
+  }, [stopTimer, stopLiveWatch, acquireLocation]);
 
   const startLiveLocationStream = useCallback(
     (eventId: string) => {
@@ -162,7 +195,18 @@ export function SOSView({
     setPhase('submitting');
 
     try {
-      const c = coordsRef.current;
+      let c = coordsRef.current;
+      if (!c) {
+        const pending = locPromiseRef.current ?? acquireLocation();
+        c = await Promise.race([
+          pending,
+          new Promise<GeoCoords | null>((resolve) => window.setTimeout(() => resolve(coordsRef.current), 2500)),
+        ]);
+        if (c) {
+          coordsRef.current = c;
+          if (activeRef.current) setLiveCoords(c);
+        }
+      }
       const body: Record<string, unknown> = {
         note: noteRef.current.trim(),
         triggerSource: triggerRef.current,
@@ -173,7 +217,12 @@ export function SOSView({
         if (c.accuracy != null) body.accuracy = c.accuracy;
       }
 
-      const res = await apiRequest<{ success: boolean; smsConfigured?: boolean; event: SosEvent }>('/api/sos', {
+      const res = await apiRequest<{
+        success: boolean;
+        smsConfigured?: boolean;
+        telegramConfigured?: boolean;
+        event: SosEvent;
+      }>('/api/sos', {
         method: 'POST',
         body: JSON.stringify(body),
       });
@@ -181,6 +230,9 @@ export function SOSView({
       if (!activeRef.current) return;
       if (typeof res.smsConfigured === 'boolean') {
         setServerSmsReady(res.smsConfigured);
+      }
+      if (typeof res.telegramConfigured === 'boolean') {
+        setServerTelegramReady(res.telegramConfigured);
       }
       setCreatedEvent(res.event);
       onEventCreated(res.event);
@@ -204,24 +256,20 @@ export function SOSView({
       setTriggerSource(source);
       triggerRef.current = source;
       setDuration(targetSeconds);
-      coordsRef.current = null;
-      setLiveCoords(null);
-      setLocHint('Acquiring GPS coordinates...');
+      if (coordsRef.current) {
+        setLiveCoords(coordsRef.current);
+        setLocHint(
+          `Coordinates locked (±${coordsRef.current.accuracy != null ? Math.round(coordsRef.current.accuracy) : '?'}m) — refreshing...`
+        );
+      } else {
+        setLiveCoords(null);
+        setLocHint('Acquiring GPS coordinates...');
+      }
       setSecondsLeft(targetSeconds);
       setErrorMsg('');
       setPhase('countdown');
 
-      getCurrentCoords(true)
-        .then((coords) => {
-          if (!activeRef.current) return;
-          coordsRef.current = coords;
-          setLiveCoords(coords);
-          setLocHint(`Coordinates locked (±${coords.accuracy != null ? Math.round(coords.accuracy) : '?'}m)`);
-        })
-        .catch(() => {
-          if (!activeRef.current) return;
-          setLocHint('Location unavailable — alert will send without coordinates');
-        });
+      void acquireLocation();
 
       if (user.soundAlert) playBeep();
 
@@ -242,7 +290,7 @@ export function SOSView({
         }
       }, 1000);
     },
-    [stopTimer, stopLiveWatch, submitSOS, user.countdownSeconds, user.soundAlert]
+    [stopTimer, stopLiveWatch, submitSOS, acquireLocation, user.countdownSeconds, user.soundAlert]
   );
 
   // Immediately start 5-second countdown when triggered by shake or drop detection
@@ -410,14 +458,38 @@ export function SOSView({
             }
           };
 
+          const sentRealAttempts = createdEvent.notificationAttempts.filter(
+            (a) => (a.provider === 'telegram' || a.provider === 'twilio') && a.status === 'sent'
+          );
+          const failedAttempts = createdEvent.notificationAttempts.filter((a) => a.status === 'failed');
+          const manualOnlyAttempts = createdEvent.notificationAttempts.filter((a) => a.provider === 'mock');
+          const anyAutoDelivered = sentRealAttempts.length > 0;
+          const anyFailed = failedAttempts.length > 0;
+          const anyNeedsManual = manualOnlyAttempts.length > 0 || (!serverSmsReady && !serverTelegramReady) || anyFailed;
+          const firstFailure = failedAttempts.find((a) => a.errorDetail)?.errorDetail;
+
           return (
             <div className="space-y-5">
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-safe-soft text-safe sm:h-16 sm:w-16">
-                <CheckCircle2 className="h-7 w-7 sm:h-8 sm:w-8" />
+              <div
+                className={`mx-auto flex h-14 w-14 items-center justify-center rounded-2xl sm:h-16 sm:w-16 ${
+                  anyAutoDelivered ? 'bg-safe-soft text-safe' : anyFailed ? 'bg-signal-soft text-signal' : 'bg-caution-soft text-caution'
+                }`}
+              >
+                {anyAutoDelivered ? (
+                  <CheckCircle2 className="h-7 w-7 sm:h-8 sm:w-8" />
+                ) : (
+                  <AlertTriangle className="h-7 w-7 sm:h-8 sm:w-8" />
+                )}
               </div>
               <div>
                 <h1 className="font-display text-2xl font-bold text-ink">
-                  {serverSmsReady ? 'SOS sent automatically' : 'SOS alert recorded'}
+                  {anyAutoDelivered && !anyFailed
+                    ? 'SOS alert delivered automatically'
+                    : anyAutoDelivered && anyFailed
+                      ? 'SOS partially delivered'
+                      : anyFailed
+                        ? 'Automatic alert failed — send manually'
+                        : 'SOS alert recorded'}
                 </h1>
                 <p className="mt-1.5 text-sm text-muted">
                   {createdEvent.location.available && createdEvent.location.latitude != null && createdEvent.location.longitude != null
@@ -432,78 +504,77 @@ export function SOSView({
                 )}
               </div>
 
-              {/* Automatic Direct SMS Status */}
-              {(() => {
-                const failedAttempts = createdEvent.notificationAttempts.filter((a) => a.status === 'failed');
-                const hasFailures = failedAttempts.length > 0;
-                const firstFailure = failedAttempts.find((a) => a.errorDetail)?.errorDetail;
-                const showMessagesFallback = !serverSmsReady || hasFailures;
-
-                return (
-                  <div
-                    className={`rounded-2xl border p-4 text-left ${
-                      hasFailures ? 'border-signal/35 bg-signal-soft' : 'border-plum/30 bg-plum-soft'
+              {/* Automatic Delivery & Free Backup Panel */}
+              <div
+                className={`rounded-2xl border p-4 text-left ${
+                  anyFailed
+                    ? 'border-signal/35 bg-signal-soft'
+                    : anyAutoDelivered
+                      ? 'border-safe/35 bg-safe-soft'
+                      : 'border-plum/30 bg-plum-soft'
+                }`}
+              >
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <p
+                    className={`text-xs font-semibold ${
+                      anyFailed ? 'text-signal' : anyAutoDelivered ? 'text-safe' : 'text-plum'
                     }`}
                   >
-                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                      <p className={`text-xs font-semibold ${hasFailures ? 'text-signal' : 'text-plum'}`}>
-                        {hasFailures
-                          ? `Direct SMS failed for ${failedAttempts.length} contact${failedAttempts.length === 1 ? '' : 's'} — send via Messages below`
-                          : serverSmsReady
-                            ? 'Automatic direct SMS dispatched via Twilio'
-                            : 'Direct SMS gateway not configured yet'}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void copySms()}
-                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-semibold text-ink hover:bg-canvas whitespace-nowrap"
-                      >
-                        {copiedSms ? <Check className="h-3.5 w-3.5 text-safe" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedSms ? 'Copied' : 'Copy text'}
-                      </button>
-                    </div>
-                    {hasFailures && firstFailure && (
-                      <p className="mb-2.5 text-xs leading-relaxed text-signal">{firstFailure}</p>
-                    )}
-                    <pre className="whitespace-pre-wrap break-words rounded-xl border border-line bg-surface p-3 font-sans text-xs leading-relaxed text-ink">
-                      {smsBody}
-                    </pre>
-                    {showMessagesFallback && (
-                      <>
-                        <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                          <a
-                            href={smsAllHref}
-                            className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-plum px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-plum-hover"
-                          >
-                            <MessageSquare className="h-4 w-4 shrink-0" />
-                            {recipientPhones.length > 0
-                              ? `Open Messages (${recipientPhones.length})`
-                              : 'Open Messages'}
-                          </a>
-                          <a
-                            href={buildWhatsAppHref(recipientPhones[0], smsBody)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-safe/35 bg-safe-soft px-4 py-2.5 text-sm font-semibold text-safe transition-colors hover:bg-safe hover:text-white"
-                          >
-                            <Send className="h-4 w-4 shrink-0" />
-                            Send on WhatsApp
-                          </a>
-                        </div>
-                        {!serverSmsReady && (
-                          <p className="mt-2 text-[11px] leading-snug text-muted">
-                            Messages and WhatsApp are free via your phone plan. For silent server alerts, configure a Twilio trial/paid number or switch to a free Telegram bot or email alert.
-                          </p>
-                        )}
-                      </>
-                    )}
-                  </div>
-                );
-              })()}
+                    {anyFailed
+                      ? `Delivery failed for ${failedAttempts.length} attempt${failedAttempts.length === 1 ? '' : 's'} — use SMS / WhatsApp below`
+                      : anyAutoDelivered
+                        ? `Sent automatically via ${Array.from(
+                            new Set(sentRealAttempts.map((a) => (a.provider === 'telegram' ? 'Telegram' : 'Twilio SMS')))
+                          ).join(' + ')} (${sentRealAttempts.length})`
+                        : serverTelegramReady
+                          ? 'No contacts linked to Telegram yet — send via SMS or WhatsApp'
+                          : 'Manual send required — open Messages or WhatsApp below'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void copySms()}
+                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-semibold text-ink hover:bg-canvas whitespace-nowrap"
+                  >
+                    {copiedSms ? <Check className="h-3.5 w-3.5 text-safe" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedSms ? 'Copied' : 'Copy text'}
+                  </button>
+                </div>
+                {anyFailed && firstFailure && (
+                  <p className="mb-2.5 text-xs leading-relaxed text-signal">{firstFailure}</p>
+                )}
+                <pre className="whitespace-pre-wrap break-words rounded-xl border border-line bg-surface p-3 font-sans text-xs leading-relaxed text-ink">
+                  {smsBody}
+                </pre>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  <a
+                    href={smsAllHref}
+                    className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-plum px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-plum-hover"
+                  >
+                    <MessageSquare className="h-4 w-4 shrink-0" />
+                    {recipientPhones.length > 0
+                      ? `Open Messages (${recipientPhones.length})`
+                      : 'Open Messages'}
+                  </a>
+                  <a
+                    href={buildWhatsAppHref(recipientPhones[0], smsBody)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-safe/35 bg-surface px-4 py-2.5 text-sm font-semibold text-safe transition-colors hover:bg-safe hover:text-white"
+                  >
+                    <Send className="h-4 w-4 shrink-0" />
+                    Send on WhatsApp
+                  </a>
+                </div>
+                {anyNeedsManual && !serverTelegramReady && !serverSmsReady && (
+                  <p className="mt-2 text-[11px] leading-snug text-muted">
+                    Messages and WhatsApp open pre-filled for free via your phone plan. Set TELEGRAM_BOT_TOKEN and link contact Chat IDs for automatic internet alerts.
+                  </p>
+                )}
+              </div>
 
               <div className="rounded-2xl border border-line bg-canvas p-4 text-left">
                 <p className="mb-2.5 text-xs font-semibold text-ink">
-                  Trusted contacts ({createdEvent.notificationAttempts.length})
+                  Delivery log ({createdEvent.notificationAttempts.length})
                 </p>
                 {createdEvent.notificationAttempts.length === 0 ? (
                   <p className="text-xs text-muted">
@@ -511,42 +582,55 @@ export function SOSView({
                   </p>
                 ) : (
                   <ul className="divide-y divide-line text-xs">
-                    {createdEvent.notificationAttempts.map((a, idx) => (
-                      <li key={`${a.contactName}-${idx}`} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
-                        <div className="min-w-0">
-                          <p className="truncate font-semibold text-ink">
-                            {a.contactName} <span className="font-normal text-muted">({a.relationship})</span>
-                          </p>
-                          <p className={`text-[11px] ${a.status === 'failed' ? 'text-signal' : 'text-safe'}`}>
-                            {a.provider === 'twilio'
-                              ? a.status === 'sent'
-                                ? 'Sent directly via Twilio SMS'
-                                : a.errorDetail || 'Direct SMS delivery failed'
-                              : 'Preview mode — configure Twilio for silent SMS'}
-                          </p>
-                        </div>
-                        {a.contactPhone && (
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <a
-                              href={buildSmsHref(a.contactPhone, smsBody)}
-                              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 font-semibold text-ink transition-colors hover:border-plum hover:text-plum whitespace-nowrap"
-                            >
-                              <MessageSquare className="h-3.5 w-3.5" />
-                              SMS
-                            </a>
-                            <a
-                              href={buildWhatsAppHref(a.contactPhone, smsBody)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-safe/30 bg-safe-soft px-2.5 font-semibold text-safe transition-colors hover:bg-safe hover:text-white whitespace-nowrap"
-                            >
-                              <Send className="h-3.5 w-3.5" />
-                              WA
-                            </a>
+                    {createdEvent.notificationAttempts.map((a, idx) => {
+                      const statusLabel =
+                        a.provider === 'telegram'
+                          ? a.status === 'sent'
+                            ? 'Delivered via Telegram Bot (with GPS pin)'
+                            : a.errorDetail || 'Telegram delivery failed'
+                          : a.provider === 'twilio'
+                            ? a.status === 'sent'
+                              ? 'Accepted by Twilio SMS'
+                              : a.errorDetail || 'Twilio SMS delivery failed'
+                            : a.errorDetail || 'Manual send required — tap SMS or WA';
+                      const statusColor =
+                        a.status === 'failed'
+                          ? 'text-signal'
+                          : a.provider === 'mock'
+                            ? 'text-caution'
+                            : 'text-safe';
+
+                      return (
+                        <li key={`${a.contactName}-${a.provider}-${idx}`} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                          <div className="min-w-0">
+                            <p className="truncate font-semibold text-ink">
+                              {a.contactName} <span className="font-normal text-muted">({a.relationship})</span>
+                            </p>
+                            <p className={`text-[11px] ${statusColor}`}>{statusLabel}</p>
                           </div>
-                        )}
-                      </li>
-                    ))}
+                          {a.contactPhone && (
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <a
+                                href={buildSmsHref(a.contactPhone, smsBody)}
+                                className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 font-semibold text-ink transition-colors hover:border-plum hover:text-plum whitespace-nowrap"
+                              >
+                                <MessageSquare className="h-3.5 w-3.5" />
+                                SMS
+                              </a>
+                              <a
+                                href={buildWhatsAppHref(a.contactPhone, smsBody)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-safe/30 bg-safe-soft px-2.5 font-semibold text-safe transition-colors hover:bg-safe hover:text-white whitespace-nowrap"
+                              >
+                                <Send className="h-3.5 w-3.5" />
+                                WA
+                              </a>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>

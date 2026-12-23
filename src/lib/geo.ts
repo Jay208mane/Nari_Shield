@@ -36,6 +36,57 @@ export function getCurrentCoords(highAccuracy = false): Promise<GeoCoords> {
   });
 }
 
+function requestCoords(options: PositionOptions): Promise<GeoCoords> {
+  return new Promise((resolve, reject) => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      reject(new Error('Geolocation is not supported by this browser.'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        resolve({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+          timestamp: pos.timestamp,
+        });
+      },
+      (err) => reject(err),
+      options
+    );
+  });
+}
+
+/**
+ * Acquires the most accurate location available quickly for SOS alerts:
+ * tries high-accuracy GPS first, and falls back to cached / network-assisted
+ * location if high-accuracy times out or is unavailable indoors.
+ */
+export async function getBestAvailableCoords(): Promise<GeoCoords> {
+  try {
+    return await requestCoords({
+      enableHighAccuracy: true,
+      timeout: 4500,
+      maximumAge: 30000,
+    });
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    // If user explicitly denied permission, don't waste time retrying.
+    if (code === 1) {
+      throw new Error('Location permission was denied. Allow location access in your browser site settings.');
+    }
+    try {
+      return await requestCoords({
+        enableHighAccuracy: false,
+        timeout: 4000,
+        maximumAge: 180000,
+      });
+    } catch {
+      throw new Error('Location signal is currently unavailable. Check device GPS settings.');
+    }
+  }
+}
+
 export function distanceKm(lat1: number, lon1: number, lat2: number, lon2: number): string {
   const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
