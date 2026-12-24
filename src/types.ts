@@ -11,6 +11,8 @@ export type ViewId =
 export type AuthView = 'welcome' | 'login' | 'register' | 'forgot' | 'reset';
 
 export type MotionSensitivity = 'low' | 'balanced' | 'high';
+export type PushTone = 'siren' | 'urgent_chime' | 'gentle';
+export type DeliveryStatus = 'accepted' | 'sent' | 'delivered' | 'opened' | 'failed';
 
 export interface User {
   id: string;
@@ -27,8 +29,22 @@ export interface User {
   shakeDetect: boolean;
   dropDetect: boolean;
   motionSensitivity: MotionSensitivity;
+  pushAlertsEnabled?: boolean;
+  pushTone?: PushTone;
+  pushVibrate?: boolean;
+  pushLockScreenDetails?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PushDeviceInfo {
+  id: string;
+  platform: 'web' | 'android';
+  deviceLabel: string;
+  tokenPreview?: string;
+  active: boolean;
+  lastSeenAt: string;
+  createdAt: string;
 }
 
 export type TelegramConnectionStatus = 'not_connected' | 'waiting' | 'connected' | 'failed';
@@ -65,9 +81,15 @@ export interface NotificationAttempt {
   contactPhone?: string;
   contactEmail?: string | null;
   relationship: string;
-  provider: 'inapp' | 'email' | 'telegram' | 'twilio' | 'mock';
-  status: 'sent' | 'failed';
+  provider: 'inapp' | 'fcm' | 'email' | 'telegram' | 'twilio' | 'mock';
+  status: DeliveryStatus;
   errorDetail?: string | null;
+  alertId?: string | null;
+  tokenId?: string | null;
+  deviceLabel?: string | null;
+  acceptedAt?: string | null;
+  deliveredAt?: string | null;
+  openedAt?: string | null;
   attemptedAt: string;
 }
 
@@ -88,6 +110,8 @@ export interface InAppAlert {
     updatedAt?: string;
   };
   read: boolean;
+  deliveredAt?: string | null;
+  openedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

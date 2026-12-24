@@ -7,52 +7,120 @@ import {
   MapPin,
   PhoneCall,
   RefreshCw,
+  Settings2,
   ShieldAlert,
   ShieldCheck,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { playIncomingSosBurst } from '../lib/alertSound';
 import { formatCoord } from '../lib/geo';
-import type { InAppAlert } from '../types';
+import { showMobileNotification } from '../lib/notifications';
+import {
+  registerDeviceForPushNotifications,
+  type PushRegistrationStatus,
+} from '../lib/fcm';
+import type { InAppAlert, User } from '../types';
 
 interface AlertsViewProps {
+  user: User;
   alerts: InAppAlert[];
   loading: boolean;
+  sosAlarmRinging?: boolean;
+  pushStatus?: PushRegistrationStatus | 'idle';
+  fcmVapidConfigured?: boolean;
+  fcmPermissionIssue?: boolean;
+  onPushStatusChange?: (status: PushRegistrationStatus) => void;
+  onStopAlarm?: () => void;
   onRefresh: () => void;
   onAlertsChanged: (next: InAppAlert[]) => void;
+  onOpenSettings?: () => void;
   onNotify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }
 
 export function AlertsView({
+  user,
   alerts,
   loading,
+  sosAlarmRinging = false,
+  pushStatus = 'idle',
+  fcmVapidConfigured = false,
+  fcmPermissionIssue = false,
+  onPushStatusChange,
+  onStopAlarm,
   onRefresh,
   onAlertsChanged,
+  onOpenSettings,
   onNotify,
 }: AlertsViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [markAllBusy, setMarkAllBusy] = useState(false);
+  const [enablingPush, setEnablingPush] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() => {
     if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
     return Notification.permission;
   });
 
   const unreadCount = alerts.filter((a) => !a.read).length;
+  const pushTone = user.pushTone ?? 'siren';
+  const pushVibrate = user.pushVibrate !== false;
+  const pushAlertsEnabled = user.pushAlertsEnabled !== false;
 
-  const enableBrowserAlerts = async () => {
+  const enableBackgroundPush = async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
       onNotify('info', 'Browser notifications are not supported on this device.');
       return;
     }
+    setEnablingPush(true);
     try {
-      const result = await Notification.requestPermission();
-      setNotifPerm(result);
-      if (result === 'granted') {
-        onNotify('success', 'Instant alert notifications enabled.');
+      const res = await registerDeviceForPushNotifications({ interactive: true });
+      setNotifPerm(Notification.permission);
+      onPushStatusChange?.(res.status);
+
+      if (res.status === 'registered') {
+        onNotify('success', 'Background SOS push alerts enabled for this device.');
+      } else if (res.status === 'missing_vapid') {
+        onNotify('info', 'Permission granted. Add FIREBASE_VAPID_KEY on the server to receive closed-app web pushes.');
+      } else if (res.status === 'permission_denied') {
+        onNotify('error', 'Notifications remain blocked in browser settings — allow them to get lock-screen SOS alerts.');
+      } else if (Notification.permission === 'granted') {
+        onNotify('info', 'Notification permission granted for local and in-app alerts.');
       } else {
-        onNotify('info', 'Browser notifications remain blocked — alerts will still appear here live.');
+        onNotify('info', 'Permission was dismissed — you can re-enable alerts anytime.');
       }
     } catch {
-      onNotify('error', 'Could not enable browser notifications.');
+      onNotify('error', 'Could not configure alert notifications.');
+    } finally {
+      setEnablingPush(false);
+    }
+  };
+
+  const handleTestEmergencyNotification = async () => {
+    setTestingPush(true);
+    playIncomingSosBurst(pushTone, pushVibrate);
+    await showMobileNotification({
+      title: 'Test Emergency Alert — NariShield',
+      body: 'Emergency push sound, vibration, and action buttons are working.',
+      tag: `narishield-test-${Date.now()}`,
+      urgent: true,
+      vibrate: pushVibrate,
+      url: '/?view=alerts',
+    });
+
+    try {
+      const res = await apiRequest<{
+        success: boolean;
+        deviceCount: number;
+        acceptedCount: number;
+        message: string;
+      }>('/api/notifications/test', { method: 'POST' });
+      onNotify(res.acceptedCount > 0 ? 'success' : 'info', res.message);
+    } catch (err) {
+      onNotify('info', err instanceof Error ? err.message : 'Played local emergency tone & notification preview.');
+    } finally {
+      setTestingPush(false);
     }
   };
 
@@ -95,14 +163,44 @@ export function AlertsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {notifPerm === 'default' && (
+          {sosAlarmRinging && onStopAlarm && (
             <button
               type="button"
-              onClick={() => void enableBrowserAlerts()}
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-plum/30 bg-plum-soft px-3.5 text-xs font-semibold text-plum hover:bg-plum hover:text-white transition-colors whitespace-nowrap"
+              onClick={onStopAlarm}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-signal px-3.5 text-xs font-semibold text-white hover:bg-signal-hover transition-colors whitespace-nowrap"
+            >
+              <VolumeX className="h-3.5 w-3.5" />
+              Stop Siren
+            </button>
+          )}
+          {notifPerm !== 'denied' && pushStatus !== 'registered' && (
+            <button
+              type="button"
+              disabled={enablingPush}
+              onClick={() => void enableBackgroundPush()}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-plum/30 bg-plum-soft px-3.5 text-xs font-semibold text-plum hover:bg-plum hover:text-white transition-colors disabled:opacity-60 whitespace-nowrap"
             >
               <BellRing className="h-3.5 w-3.5" />
-              Enable Alerts
+              {enablingPush ? 'Enabling...' : 'Enable Background Push'}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={testingPush}
+            onClick={() => void handleTestEmergencyNotification()}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-line bg-surface px-3.5 text-xs font-semibold text-ink hover:bg-subtle disabled:opacity-60 whitespace-nowrap"
+          >
+            <Volume2 className="h-3.5 w-3.5 text-signal" />
+            {testingPush ? 'Testing...' : 'Test Emergency Notification'}
+          </button>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-line bg-surface px-3.5 text-xs font-semibold text-ink hover:bg-subtle whitespace-nowrap"
+            >
+              <Settings2 className="h-3.5 w-3.5 text-muted" />
+              Alert Behavior
             </button>
           )}
           {unreadCount > 0 && (
@@ -128,10 +226,42 @@ export function AlertsView({
         </div>
       </div>
 
+      {!pushAlertsEnabled && (
+        <div className="rounded-2xl border border-caution/30 bg-caution-soft px-4 py-3 text-xs leading-relaxed text-ink">
+          <strong className="font-semibold text-caution">Emergency push alerts are paused in your profile:</strong> open{' '}
+          {onOpenSettings ? (
+            <button type="button" onClick={onOpenSettings} className="font-semibold underline">
+              Profile &amp; Settings
+            </button>
+          ) : (
+            'Profile & Settings'
+          )}{' '}
+          to re-enable background SOS sound and push alerts.
+        </div>
+      )}
+
+      {notifPerm === 'denied' && (
+        <div className="rounded-2xl border border-caution/30 bg-caution-soft px-4 py-3 text-xs leading-relaxed text-ink">
+          <strong className="font-semibold text-caution">Notifications are blocked on this device:</strong> open your browser or Android app settings for NariShield and allow Notifications so incoming SOS alerts wake your screen even when the app is closed.
+        </div>
+      )}
+
+      {notifPerm === 'granted' && (!fcmVapidConfigured || fcmPermissionIssue) && (
+        <div className="rounded-2xl border border-line bg-surface px-4 py-3 text-xs leading-relaxed text-muted">
+          <strong className="font-semibold text-ink">Background push setup note:</strong>{' '}
+          {!fcmVapidConfigured
+            ? 'Web push certificate key (FIREBASE_VAPID_KEY) is not configured on the server yet, so alerts fire when the app is open.'
+            : 'Cloud messaging permission needs to be granted to the server service account in Firebase Console / Google Cloud IAM for closed-app push dispatch.'}
+        </div>
+      )}
+
       <div className="flex items-start gap-3 rounded-2xl border border-line bg-surface px-4 py-3 text-xs text-muted">
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-safe" />
         <p className="leading-relaxed">
-          <strong className="font-semibold text-ink">Strict privacy:</strong> you only see alerts and live locations from accounts that explicitly added your email address or phone number as a trusted contact. No Telegram linking is required.
+          <strong className="font-semibold text-ink">Strict privacy &amp; distinct SOS alert:</strong> you only see alerts and live locations from accounts that explicitly added your email address or phone number as a trusted contact.{' '}
+          {pushStatus === 'registered'
+            ? 'This device is registered for closed-app background emergency notifications.'
+            : 'Enable background push above so this device is notified even when closed or locked.'}
         </p>
       </div>
 
@@ -236,6 +366,13 @@ export function AlertsView({
                         href={mapUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        onClick={() => {
+                          if (!alert.openedAt) {
+                            void apiRequest(`/api/alerts/incoming/${encodeURIComponent(alert.id)}/opened`, {
+                              method: 'POST',
+                            }).catch(() => {});
+                          }
+                        }}
                         className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
                           isActiveSos
                             ? 'bg-signal text-white hover:bg-signal-hover'
@@ -249,6 +386,13 @@ export function AlertsView({
                     {isActiveSos && (
                       <a
                         href="tel:112"
+                        onClick={() => {
+                          if (!alert.openedAt) {
+                            void apiRequest(`/api/alerts/incoming/${encodeURIComponent(alert.id)}/opened`, {
+                              method: 'POST',
+                            }).catch(() => {});
+                          }
+                        }}
                         className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-signal/35 bg-surface px-3.5 text-xs font-semibold text-signal hover:bg-signal-soft whitespace-nowrap"
                       >
                         <PhoneCall className="h-3.5 w-3.5" />

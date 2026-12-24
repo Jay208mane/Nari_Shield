@@ -10,53 +10,149 @@ import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import { initializeApp as initAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
 import { getAuth as getAdminAuth, type Auth as FirebaseAdminAuth } from 'firebase-admin/auth';
+import { getMessaging, type Messaging, type Message as FcmMessage } from 'firebase-admin/messaging';
+import { MongoClient, type Collection, type Db } from 'mongodb';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function cleanEnv(name: string): string {
+  const raw = process.env[name];
+  if (!raw) return '';
+  let trimmed = raw.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 const PORT = Number(process.env.PORT) || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+let JWT_SECRET = cleanEnv('JWT_SECRET');
+const ENV_JWT_CONFIGURED = Boolean(JWT_SECRET);
+const SESSION_COOKIE_NAME = 'ns_session';
+const SESSION_MAX_AGE_MS = 400 * 24 * 60 * 60 * 1000;
 const SOS_COOLDOWN_MS = 2 * 60 * 1000;
 const RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
 const RESET_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 
-// Initialize Firebase Admin strictly with projectId for ID token verification (requires no IAM role).
-// Always prefer firebase-applet-config.json so the server verifies against the exact same project
-// the browser client signs into; fall back to FIREBASE_PROJECT_ID only when the config file is absent.
-function initFirebaseTokenVerifier(): { auth: FirebaseAdminAuth | null; projectId: string } {
+interface ResolvedFirebaseClientConfig {
+  projectId: string;
+  apiKey: string;
+  authDomain: string;
+  appId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  vapidKey: string;
+  requestedProjectId: string;
+  pendingWebConfig: boolean;
+}
+
+function extractSenderIdFromAppId(appId: string): string {
+  const m = appId.match(/^1:([0-9]+):/);
+  return m ? m[1] : '';
+}
+
+function resolveFirebaseClientConfig(): ResolvedFirebaseClientConfig {
+  let fileCfg: Partial<ResolvedFirebaseClientConfig> = {};
   try {
-    let projectId = '';
     const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-      if (typeof parsed.projectId === 'string') {
-        const candidate = parsed.projectId.trim();
-        if (candidate && candidate !== 'remixed-project-id') {
-          projectId = candidate;
-        }
-      }
+      fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Partial<ResolvedFirebaseClientConfig>;
     }
-    const envProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
-    if (!projectId && envProjectId && envProjectId !== 'remixed-project-id') {
-      projectId = envProjectId;
-    } else if (projectId && envProjectId && envProjectId !== projectId) {
-      console.warn(
-        `FIREBASE_PROJECT_ID (${envProjectId}) differs from firebase-applet-config.json (${projectId}); using firebase-applet-config.json to match browser sign-in.`
-      );
-    }
-    if (!projectId) {
-      return { auth: null, projectId: '' };
+  } catch {
+    fileCfg = {};
+  }
+
+  const fileProjectId =
+    typeof fileCfg.projectId === 'string' && fileCfg.projectId.trim() !== 'remixed-project-id'
+      ? fileCfg.projectId.trim()
+      : '';
+  const envProjectId = cleanEnv('FIREBASE_PROJECT_ID');
+  const envApiKey = cleanEnv('FIREBASE_API_KEY');
+  const envAppId = cleanEnv('FIREBASE_APP_ID');
+  const envAuthDomain = cleanEnv('FIREBASE_AUTH_DOMAIN');
+  const envSenderId = cleanEnv('FIREBASE_MESSAGING_SENDER_ID') || extractSenderIdFromAppId(envAppId);
+  const envVapidKey = cleanEnv('FIREBASE_VAPID_KEY');
+
+  if (
+    envProjectId &&
+    envProjectId !== 'remixed-project-id' &&
+    envApiKey &&
+    envAppId
+  ) {
+    return {
+      projectId: envProjectId,
+      apiKey: envApiKey,
+      authDomain: envAuthDomain || `${envProjectId}.firebaseapp.com`,
+      appId: envAppId,
+      storageBucket: `${envProjectId}.firebasestorage.app`,
+      messagingSenderId: envSenderId,
+      vapidKey: envVapidKey,
+      requestedProjectId: envProjectId,
+      pendingWebConfig: false,
+    };
+  }
+
+  const activeProjectId =
+    fileProjectId || (envProjectId && envProjectId !== 'remixed-project-id' ? envProjectId : '');
+  const pendingWebConfig = Boolean(
+    envProjectId &&
+      envProjectId !== 'remixed-project-id' &&
+      fileProjectId &&
+      envProjectId !== fileProjectId
+  );
+  const fileAppId = typeof fileCfg.appId === 'string' ? fileCfg.appId.trim() : '';
+
+  return {
+    projectId: activeProjectId,
+    apiKey: typeof fileCfg.apiKey === 'string' ? fileCfg.apiKey.trim() : '',
+    authDomain: typeof fileCfg.authDomain === 'string' ? fileCfg.authDomain.trim() : '',
+    appId: fileAppId,
+    storageBucket: typeof fileCfg.storageBucket === 'string' ? fileCfg.storageBucket.trim() : '',
+    messagingSenderId:
+      cleanEnv('FIREBASE_MESSAGING_SENDER_ID') ||
+      (typeof fileCfg.messagingSenderId === 'string' ? fileCfg.messagingSenderId.trim() : '') ||
+      extractSenderIdFromAppId(fileAppId),
+    vapidKey: envVapidKey,
+    requestedProjectId: envProjectId || activeProjectId,
+    pendingWebConfig,
+  };
+}
+
+// Initialize Firebase Admin with projectId (ADC handles FCM when IAM role is granted; verifyIdToken works immediately).
+function initFirebaseAdminServices(): {
+  auth: FirebaseAdminAuth | null;
+  messaging: Messaging | null;
+  projectId: string;
+} {
+  try {
+    const cfg = resolveFirebaseClientConfig();
+    if (!cfg.projectId) {
+      return { auth: null, messaging: null, projectId: '' };
     }
     const existing = getAdminApps().find((a) => a.name === 'narishield-auth-verifier');
-    const adminApp = existing ?? initAdminApp({ projectId }, 'narishield-auth-verifier');
-    return { auth: getAdminAuth(adminApp), projectId };
-  } catch (err) {
-    console.warn('Firebase token verifier unavailable — Google Sign-In disabled.', err instanceof Error ? err.message : '');
-    return { auth: null, projectId: '' };
+    const adminApp = existing ?? initAdminApp({ projectId: cfg.projectId }, 'narishield-auth-verifier');
+    let messaging: Messaging | null = null;
+    try {
+      messaging = getMessaging(adminApp);
+    } catch {
+      messaging = null;
+    }
+    return { auth: getAdminAuth(adminApp), messaging, projectId: cfg.projectId };
+  } catch {
+    return { auth: null, messaging: null, projectId: '' };
   }
 }
 
-const { auth: firebaseAdminAuth, projectId: firebaseProjectId } = initFirebaseTokenVerifier();
+const {
+  auth: firebaseAdminAuth,
+  messaging: firebaseAdminMessaging,
+  projectId: firebaseProjectId,
+} = initFirebaseAdminServices();
+let fcmPermissionIssue = false;
 
 let googleCertCache: { certs: Record<string, string>; expiresAt: number } | null = null;
 
@@ -169,6 +265,8 @@ type SosStatus = 'active' | 'resolved' | 'cancelled' | 'false_alarm';
 
 type MotionSensitivity = 'low' | 'balanced' | 'high';
 type TriggerSource = 'manual' | 'shake' | 'drop';
+type PushTone = 'siren' | 'urgent_chime' | 'gentle';
+type DeliveryStatus = 'accepted' | 'sent' | 'delivered' | 'opened' | 'failed';
 
 interface UserRecord {
   id: string;
@@ -188,6 +286,10 @@ interface UserRecord {
   shakeDetect: boolean;
   dropDetect: boolean;
   motionSensitivity: MotionSensitivity;
+  pushAlertsEnabled?: boolean;
+  pushTone?: PushTone;
+  pushVibrate?: boolean;
+  pushLockScreenDetails?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -218,9 +320,15 @@ interface NotificationAttempt {
   contactPhone: string;
   contactEmail?: string | null;
   relationship: string;
-  provider: 'inapp' | 'email' | 'telegram' | 'twilio' | 'mock';
-  status: 'sent' | 'failed';
+  provider: 'inapp' | 'fcm' | 'email' | 'telegram' | 'twilio' | 'mock';
+  status: DeliveryStatus;
   errorDetail?: string | null;
+  alertId?: string | null;
+  tokenId?: string | null;
+  deviceLabel?: string | null;
+  acceptedAt?: string | null;
+  deliveredAt?: string | null;
+  openedAt?: string | null;
   attemptedAt: string;
 }
 
@@ -243,6 +351,22 @@ interface InAppAlertRecord {
     updatedAt?: string;
   };
   read: boolean;
+  deliveredAt?: string | null;
+  openedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface FcmTokenRecord {
+  id: string;
+  userId: string;
+  token: string;
+  platform: 'web' | 'android';
+  deviceLabel: string;
+  userAgent: string;
+  active: boolean;
+  lastSeenAt: string;
+  lastError?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -270,20 +394,88 @@ interface AuthRequest extends Request {
   user?: UserRecord;
 }
 
-// ── Persistent local store (survives server restarts; bcrypt hashes only) ────
+// ── Persistent store (MongoDB primary when MONGO_URI is reachable, JSON fallback otherwise) ──
 const DATA_FILE = path.resolve(__dirname, '.narishield-data.json');
 const usersById = new Map<string, UserRecord>();
 const usersByEmail = new Map<string, string>();
 const contactsById = new Map<string, ContactRecord>();
 const sosEventsById = new Map<string, SosEventRecord>();
 const inAppAlertsById = new Map<string, InAppAlertRecord>();
+const fcmTokensById = new Map<string, FcmTokenRecord>();
+const fcmTokenIdByValue = new Map<string, string>();
 let lastTelegramUpdateId = 0;
 
+interface AppStateDoc {
+  id: string;
+  lastTelegramUpdateId: number;
+}
+
+let mongoClient: MongoClient | null = null;
+let mongoDb: Db | null = null;
+let mongoUsersCol: Collection<UserRecord> | null = null;
+let mongoContactsCol: Collection<ContactRecord> | null = null;
+let mongoSosCol: Collection<SosEventRecord> | null = null;
+let mongoAlertsCol: Collection<InAppAlertRecord> | null = null;
+let mongoFcmTokensCol: Collection<FcmTokenRecord> | null = null;
+let mongoStateCol: Collection<AppStateDoc> | null = null;
+let mongoConnected = false;
+let mongoLastError: string | null = null;
+
+function extractMongoFailureText(err: unknown): string {
+  const parts: string[] = [];
+  if (err instanceof Error) {
+    if (err.message) parts.push(err.message);
+    const anyErr = err as Error & {
+      code?: unknown;
+      cause?: unknown;
+      reason?: { servers?: Map<string, { error?: { message?: string } }> };
+    };
+    if (anyErr.code) parts.push(`code=${String(anyErr.code)}`);
+    if (anyErr.cause instanceof Error && anyErr.cause.message) {
+      parts.push(anyErr.cause.message);
+    }
+    if (anyErr.reason?.servers && typeof anyErr.reason.servers.values === 'function') {
+      for (const srv of anyErr.reason.servers.values()) {
+        if (srv?.error?.message) parts.push(srv.error.message);
+      }
+    }
+  } else {
+    parts.push(String(err || ''));
+  }
+  return parts
+    .join(' | ')
+    .replace(/mongodb(?:\+srv)?:\/\/[^\s]+/gi, '[redacted-uri]')
+    .replace(/\/\/[^/\s@]+@/g, '//[credentials]@')
+    .replace(/[a-z0-9.-]+\.mongodb\.net(?::\d+)?/gi, '[atlas-host]');
+}
+
+function sanitizeMongoError(err: unknown): string {
+  const scrubbed = extractMongoFailureText(err);
+  if (/whitelist|allowlist|not authorized.*ip|tlsv1 alert internal error|alert internal error/i.test(scrubbed)) {
+    return `MongoDB Atlas rejected TLS handshake (${scrubbed.slice(0, 140)}). Confirm Atlas Network Access has 0.0.0.0/0 active and the cluster is not paused.`;
+  }
+  if (/bad auth|authentication failed|auth failed/i.test(scrubbed)) {
+    return 'MongoDB authentication failed — double-check the username and password in MONGO_URI.';
+  }
+  if (/enotfound|querySrv/i.test(scrubbed)) {
+    return 'MongoDB host could not be resolved — check the cluster hostname in MONGO_URI.';
+  }
+  if (/timed out|server selection timed out|etimedout|econnrefused|ehostunreach|enetunreach/i.test(scrubbed)) {
+    return `Could not reach MongoDB server (${scrubbed.slice(0, 140)}). Confirm Atlas Network Access allows 0.0.0.0/0.`;
+  }
+  if (/ssl|tls|certificate/i.test(scrubbed)) {
+    return `MongoDB TLS handshake failed (${scrubbed.slice(0, 160)}).`;
+  }
+  return scrubbed.slice(0, 180) || 'MongoDB connection failed.';
+}
+
 interface PersistedSnapshot {
+  jwtSecret?: string;
   users: UserRecord[];
   contacts: ContactRecord[];
   sosEvents: SosEventRecord[];
   inAppAlerts?: InAppAlertRecord[];
+  fcmTokens?: FcmTokenRecord[];
   lastTelegramUpdateId?: number;
 }
 
@@ -292,6 +484,9 @@ function loadStore() {
     if (!fs.existsSync(DATA_FILE)) return;
     const raw = fs.readFileSync(DATA_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PersistedSnapshot>;
+    if (!JWT_SECRET && typeof parsed.jwtSecret === 'string' && parsed.jwtSecret.length >= 32) {
+      JWT_SECRET = parsed.jwtSecret;
+    }
     for (const u of parsed.users ?? []) {
       if (u && typeof u.id === 'string' && typeof u.email === 'string' && typeof u.passwordHash === 'string') {
         if (!u.authProvider) {
@@ -319,6 +514,12 @@ function loadStore() {
         inAppAlertsById.set(a.id, a);
       }
     }
+    for (const t of parsed.fcmTokens ?? []) {
+      if (t && typeof t.id === 'string' && typeof t.userId === 'string' && typeof t.token === 'string') {
+        fcmTokensById.set(t.id, t);
+        fcmTokenIdByValue.set(t.token, t.id);
+      }
+    }
     if (typeof parsed.lastTelegramUpdateId === 'number' && Number.isFinite(parsed.lastTelegramUpdateId) && parsed.lastTelegramUpdateId > 0) {
       lastTelegramUpdateId = parsed.lastTelegramUpdateId;
     }
@@ -328,12 +529,15 @@ function loadStore() {
 }
 
 function saveStore() {
+  if (mongoConnected) return;
   try {
     const payload: PersistedSnapshot = {
+      ...(ENV_JWT_CONFIGURED ? {} : { jwtSecret: JWT_SECRET }),
       users: Array.from(usersById.values()),
       contacts: Array.from(contactsById.values()),
       sosEvents: Array.from(sosEventsById.values()),
       inAppAlerts: Array.from(inAppAlertsById.values()).slice(-500),
+      fcmTokens: Array.from(fcmTokensById.values()),
       lastTelegramUpdateId,
     };
     const tmpFile = `${DATA_FILE}.tmp`;
@@ -344,7 +548,266 @@ function saveStore() {
   }
 }
 
+let mongoReconnectInFlight: Promise<void> | null = null;
+
+async function initMongoStore(): Promise<void> {
+  if (mongoConnected) return;
+  if (mongoReconnectInFlight) return mongoReconnectInFlight;
+
+  mongoReconnectInFlight = (async () => {
+    const mongoUri = cleanEnv('MONGO_URI');
+    if (!mongoUri) {
+      mongoConnected = false;
+      mongoLastError = null;
+      return;
+    }
+    if (!/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) {
+      mongoConnected = false;
+      mongoLastError = 'Invalid MONGO_URI format (expected mongodb:// or mongodb+srv://).';
+      console.warn(mongoLastError);
+      return;
+    }
+
+  let client: MongoClient | null = null;
+  try {
+    client = new MongoClient(mongoUri, {
+      serverSelectionTimeoutMS: 6000,
+      connectTimeoutMS: 6000,
+    });
+    await client.connect();
+    const hasExplicitDb = /mongodb(?:\+srv)?:\/\/[^/]+\/[^/?]+/i.test(mongoUri);
+    const db = hasExplicitDb ? client.db() : client.db('narishield');
+    await db.command({ ping: 1 });
+
+    const usersCol = db.collection<UserRecord>('users');
+    const contactsCol = db.collection<ContactRecord>('contacts');
+    const sosCol = db.collection<SosEventRecord>('sos_events');
+    const alertsCol = db.collection<InAppAlertRecord>('in_app_alerts');
+    const fcmTokensCol = db.collection<FcmTokenRecord>('fcm_tokens');
+    const stateCol = db.collection<AppStateDoc>('app_state');
+
+    await Promise.all([
+      usersCol.createIndex({ id: 1 }, { unique: true }),
+      usersCol.createIndex({ email: 1 }, { unique: true }),
+      contactsCol.createIndex({ id: 1 }, { unique: true }),
+      contactsCol.createIndex({ userId: 1 }),
+      sosCol.createIndex({ id: 1 }, { unique: true }),
+      sosCol.createIndex({ userId: 1, createdAt: -1 }),
+      alertsCol.createIndex({ id: 1 }, { unique: true }),
+      alertsCol.createIndex({ recipientUserId: 1, updatedAt: -1 }),
+      alertsCol.createIndex({ sosEventId: 1 }),
+      fcmTokensCol.createIndex({ id: 1 }, { unique: true }),
+      fcmTokensCol.createIndex({ token: 1 }, { unique: true }),
+      fcmTokensCol.createIndex({ userId: 1, active: 1 }),
+      stateCol.createIndex({ id: 1 }, { unique: true }),
+    ]);
+
+    const [mongoUsers, mongoContacts, mongoSos, mongoAlerts, mongoFcmTokens, stateDoc] = await Promise.all([
+      usersCol.find({}, { projection: { _id: 0 } }).toArray(),
+      contactsCol.find({}, { projection: { _id: 0 } }).toArray(),
+      sosCol.find({}, { projection: { _id: 0 } }).toArray(),
+      alertsCol.find({}, { projection: { _id: 0 } }).toArray(),
+      fcmTokensCol.find({}, { projection: { _id: 0 } }).toArray(),
+      stateCol.findOne({ id: 'singleton' }, { projection: { _id: 0 } }),
+    ]);
+
+    const mongoHasRecords =
+      mongoUsers.length > 0 ||
+      mongoContacts.length > 0 ||
+      mongoSos.length > 0 ||
+      mongoAlerts.length > 0 ||
+      mongoFcmTokens.length > 0;
+
+    if (mongoHasRecords) {
+      usersById.clear();
+      usersByEmail.clear();
+      contactsById.clear();
+      sosEventsById.clear();
+      inAppAlertsById.clear();
+      fcmTokensById.clear();
+      fcmTokenIdByValue.clear();
+
+      for (const u of mongoUsers) {
+        if (u && typeof u.id === 'string' && typeof u.email === 'string') {
+          if (!u.authProvider) u.authProvider = u.googleId ? 'google' : 'local';
+          usersById.set(u.id, u);
+          usersByEmail.set(u.email.toLowerCase(), u.id);
+        }
+      }
+      for (const c of mongoContacts) {
+        if (c && typeof c.id === 'string' && typeof c.userId === 'string') {
+          if (!c.telegramStatus) c.telegramStatus = c.telegramChatId ? 'connected' : 'not_connected';
+          contactsById.set(c.id, c);
+        }
+      }
+      for (const e of mongoSos) {
+        if (e && typeof e.id === 'string' && typeof e.userId === 'string') {
+          sosEventsById.set(e.id, e);
+        }
+      }
+      for (const a of mongoAlerts) {
+        if (a && typeof a.id === 'string' && typeof a.recipientUserId === 'string') {
+          inAppAlertsById.set(a.id, a);
+        }
+      }
+      for (const t of mongoFcmTokens) {
+        if (t && typeof t.id === 'string' && typeof t.userId === 'string' && typeof t.token === 'string') {
+          fcmTokensById.set(t.id, t);
+          fcmTokenIdByValue.set(t.token, t.id);
+        }
+      }
+      if (stateDoc && typeof stateDoc.lastTelegramUpdateId === 'number') {
+        lastTelegramUpdateId = stateDoc.lastTelegramUpdateId;
+      }
+    } else if (
+      usersById.size > 0 ||
+      contactsById.size > 0 ||
+      sosEventsById.size > 0 ||
+      inAppAlertsById.size > 0 ||
+      fcmTokensById.size > 0
+    ) {
+      // Seed any prior local records into MongoDB once on initial cutover
+      await Promise.all([
+        usersById.size > 0 ? usersCol.insertMany(Array.from(usersById.values())) : Promise.resolve(),
+        contactsById.size > 0 ? contactsCol.insertMany(Array.from(contactsById.values())) : Promise.resolve(),
+        sosEventsById.size > 0 ? sosCol.insertMany(Array.from(sosEventsById.values())) : Promise.resolve(),
+        inAppAlertsById.size > 0 ? alertsCol.insertMany(Array.from(inAppAlertsById.values())) : Promise.resolve(),
+        fcmTokensById.size > 0 ? fcmTokensCol.insertMany(Array.from(fcmTokensById.values())) : Promise.resolve(),
+        lastTelegramUpdateId > 0
+          ? stateCol.replaceOne({ id: 'singleton' }, { id: 'singleton', lastTelegramUpdateId }, { upsert: true })
+          : Promise.resolve(),
+      ]);
+    }
+
+    mongoClient = client;
+    mongoDb = db;
+    mongoUsersCol = usersCol;
+    mongoContactsCol = contactsCol;
+    mongoSosCol = sosCol;
+    mongoAlertsCol = alertsCol;
+    mongoFcmTokensCol = fcmTokensCol;
+    mongoStateCol = stateCol;
+    mongoConnected = true;
+    mongoLastError = null;
+    console.log(`Connected to MongoDB database "${db.databaseName}" (${usersById.size} users, ${fcmTokensById.size} push devices hydrated).`);
+  } catch (err) {
+    if (client) {
+      await client.close().catch(() => {});
+    }
+    mongoConnected = false;
+    mongoLastError = sanitizeMongoError(err);
+    console.warn(`MongoDB unavailable (${mongoLastError}) — falling back to local file store.`);
+  }
+  })().finally(() => {
+    mongoReconnectInFlight = null;
+  });
+
+  return mongoReconnectInFlight;
+}
+
+async function persistUser(user: UserRecord): Promise<void> {
+  if (mongoConnected && mongoUsersCol) {
+    await mongoUsersCol.replaceOne({ id: String(user.id) }, { ...user }, { upsert: true });
+    return;
+  }
+  saveStore();
+}
+
+async function persistContact(contact: ContactRecord): Promise<void> {
+  if (mongoConnected && mongoContactsCol) {
+    await mongoContactsCol.replaceOne({ id: String(contact.id) }, { ...contact }, { upsert: true });
+    return;
+  }
+  saveStore();
+}
+
+async function deleteContactDoc(id: string): Promise<void> {
+  if (mongoConnected && mongoContactsCol) {
+    await mongoContactsCol.deleteOne({ id: String(id) });
+    return;
+  }
+  saveStore();
+}
+
+async function persistSosEvent(event: SosEventRecord): Promise<void> {
+  if (mongoConnected && mongoSosCol) {
+    await mongoSosCol.replaceOne({ id: String(event.id) }, { ...event }, { upsert: true });
+    return;
+  }
+  saveStore();
+}
+
+async function deleteSosEventDoc(id: string): Promise<void> {
+  if (mongoConnected && mongoSosCol) {
+    await mongoSosCol.deleteOne({ id: String(id) });
+    return;
+  }
+  saveStore();
+}
+
+async function deleteSosEventsByUser(userId: string): Promise<void> {
+  if (mongoConnected && mongoSosCol) {
+    await mongoSosCol.deleteMany({ userId: String(userId) });
+    return;
+  }
+  saveStore();
+}
+
+async function persistInAppAlert(alert: InAppAlertRecord): Promise<void> {
+  if (mongoConnected && mongoAlertsCol) {
+    await mongoAlertsCol.replaceOne({ id: String(alert.id) }, { ...alert }, { upsert: true });
+    return;
+  }
+  saveStore();
+}
+
+async function persistFcmToken(record: FcmTokenRecord): Promise<void> {
+  if (mongoConnected && mongoFcmTokensCol) {
+    await mongoFcmTokensCol.replaceOne({ id: String(record.id) }, { ...record }, { upsert: true });
+    return;
+  }
+  saveStore();
+}
+
+async function deleteFcmTokenDoc(id: string): Promise<void> {
+  if (mongoConnected && mongoFcmTokensCol) {
+    await mongoFcmTokensCol.deleteOne({ id: String(id) });
+    return;
+  }
+  saveStore();
+}
+
+async function deleteInAppAlertsBySosIds(senderUserId: string, sosIds: string[]): Promise<void> {
+  if (sosIds.length === 0) return;
+  if (mongoConnected && mongoAlertsCol) {
+    await mongoAlertsCol.deleteMany({
+      senderUserId: String(senderUserId),
+      sosEventId: { $in: sosIds.map(String) },
+    });
+    return;
+  }
+  saveStore();
+}
+
+async function persistAppState(): Promise<void> {
+  if (mongoConnected && mongoStateCol) {
+    await mongoStateCol.replaceOne(
+      { id: 'singleton' },
+      { id: 'singleton', lastTelegramUpdateId },
+      { upsert: true }
+    );
+    return;
+  }
+  saveStore();
+}
+
 loadStore();
+if (!JWT_SECRET) {
+  JWT_SECRET = crypto.randomBytes(32).toString('hex');
+  if (!cleanEnv('MONGO_URI')) {
+    saveStore();
+  }
+}
 
 const EMAIL_RE = /^\S+@\S+\.\S+$/;
 const PHONE_RE = /^\+?[0-9]{7,15}$/;
@@ -365,6 +828,10 @@ function sanitizeUser(u: UserRecord) {
     shakeDetect: u.shakeDetect,
     dropDetect: u.dropDetect,
     motionSensitivity: u.motionSensitivity,
+    pushAlertsEnabled: u.pushAlertsEnabled !== false,
+    pushTone: u.pushTone ?? 'siren',
+    pushVibrate: u.pushVibrate !== false,
+    pushLockScreenDetails: u.pushLockScreenDetails !== false,
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
@@ -412,64 +879,203 @@ function resolveAppOrigin(req: Request): string {
   return `${isLocal ? 'http' : 'https'}://${candidate}`;
 }
 
+function scrubProviderSecrets(raw: string): string {
+  return raw
+    .replace(/\bre_[A-Za-z0-9_-]{8,}\b/g, '[redacted-key]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 320);
+}
+
+function extractEmailDomain(addr: string): string {
+  const angle = addr.match(/<([^>]+)>/);
+  const emailOnly = (angle ? angle[1] : addr).trim();
+  const atIdx = emailOnly.indexOf('@');
+  return atIdx >= 0 ? emailOnly.slice(atIdx + 1).toLowerCase() : 'invalid-format';
+}
+
+function normalizeEmailFrom(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  // Allow "Name <email@domain>" or plain "email@domain"
+  const angleMatch = cleaned.match(/^(.*?)<\s*([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)\s*>$/);
+  if (angleMatch) {
+    const label = angleMatch[1].replace(/["<>]/g, '').trim();
+    const addr = angleMatch[2].trim();
+    return label ? `${label} <${addr}>` : addr;
+  }
+  return cleaned;
+}
+
+const sentEmailDispatchKeys = new Map<string, number>();
+
+function rememberEmailDispatched(key: string) {
+  sentEmailDispatchKeys.set(key, Date.now());
+  if (sentEmailDispatchKeys.size > 2000) {
+    const oldest = sentEmailDispatchKeys.keys().next().value;
+    if (oldest) sentEmailDispatchKeys.delete(oldest);
+  }
+}
+
+function isRetryableResendStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+async function sendResendWithRetry(params: {
+  context: string;
+  toEmail: string;
+  subject: string;
+  text: string;
+  html: string;
+  idempotencyKey?: string;
+}): Promise<{ ok: boolean; duplicateSkipped?: boolean; errorDetail?: string }> {
+  const apiKey = cleanEnv('RESEND_API_KEY');
+  const rawFrom = cleanEnv('EMAIL_FROM');
+  const from = normalizeEmailFrom(rawFrom);
+  if (!apiKey || !from) {
+    console.warn(`[Resend Email] ${params.context} skipped: RESEND_API_KEY or EMAIL_FROM is missing.`);
+    return { ok: false, errorDetail: 'Email provider configuration missing (RESEND_API_KEY or EMAIL_FROM).' };
+  }
+
+  if (params.idempotencyKey && sentEmailDispatchKeys.has(params.idempotencyKey)) {
+    return { ok: true, duplicateSkipped: true };
+  }
+
+  const toDomain = extractEmailDomain(params.toEmail);
+  if (toDomain === 'example.com' || toDomain === 'test.com' || toDomain === 'invalid.com') {
+    console.debug(`[Resend Email] ${params.context} skipped for sandbox test domain "${toDomain}".`);
+    return { ok: false, errorDetail: 'Email provider rejection: Sandbox test domains cannot receive live emails.' };
+  }
+
+  const fromDomain = extractEmailDomain(from);
+  const maxAttempts = 3;
+  let lastErrorDetail = 'Email provider rejection: Delivery request was not accepted.';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      };
+      if (params.idempotencyKey) {
+        headers['Idempotency-Key'] = params.idempotencyKey.slice(0, 250);
+      }
+
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          from,
+          to: [params.toEmail],
+          subject: params.subject,
+          text: params.text,
+          html: params.html,
+        }),
+        signal: controller.signal,
+      });
+
+      if (res.ok) {
+        if (params.idempotencyKey) rememberEmailDispatched(params.idempotencyKey);
+        return { ok: true };
+      }
+
+      const rawBody = await res.text().catch(() => '');
+      let providerName = '';
+      let providerMsg = '';
+      try {
+        const errJson = JSON.parse(rawBody) as { name?: string; message?: string };
+        providerName = typeof errJson.name === 'string' ? errJson.name : '';
+        providerMsg = typeof errJson.message === 'string' ? errJson.message : '';
+      } catch {
+        providerMsg = rawBody;
+      }
+
+      if (res.status === 403) {
+        lastErrorDetail = 'Email provider rejection: Sender domain not verified or recipient not allowed in sandbox.';
+      } else if (res.status === 422) {
+        lastErrorDetail = `Email provider rejection: ${scrubProviderSecrets(providerMsg) || 'Invalid recipient or domain.'}`;
+      } else if (res.status === 401) {
+        lastErrorDetail = 'Email provider rejection: Invalid API key credentials.';
+      } else if (res.status === 429) {
+        lastErrorDetail = 'Email provider rejection: Rate limit exceeded.';
+      } else {
+        lastErrorDetail = `Email provider rejection (${res.status}): ${scrubProviderSecrets(providerMsg || 'Request failed')}`;
+      }
+
+      console.warn(
+        `[Resend Email] ${params.context} rejected (attempt ${attempt}/${maxAttempts}): status=${res.status} name=${scrubProviderSecrets(providerName || 'unknown')} fromDomain=${fromDomain} toDomain=${toDomain} reason="${scrubProviderSecrets(providerMsg)}"`
+      );
+
+      if (!isRetryableResendStatus(res.status) || attempt === maxAttempts) {
+        return { ok: false, errorDetail: lastErrorDetail };
+      }
+
+      const retryAfterSec = Number(res.headers.get('retry-after'));
+      const backoffMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 1500)
+          : 350 * attempt;
+      await new Promise((r) => setTimeout(r, backoffMs));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastErrorDetail = `Email provider transport failure: ${scrubProviderSecrets(msg)}`;
+      console.warn(
+        `[Resend Email] ${params.context} transport error (attempt ${attempt}/${maxAttempts}): fromDomain=${fromDomain} toDomain=${toDomain} reason="${scrubProviderSecrets(msg)}"`
+      );
+      if (attempt === maxAttempts) {
+        return { ok: false, errorDetail: lastErrorDetail };
+      }
+      await new Promise((r) => setTimeout(r, 350 * attempt));
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return { ok: false, errorDetail: lastErrorDetail };
+}
+
 async function sendPasswordResetEmail(
   toEmail: string,
   userName: string,
   resetUrl: string
 ): Promise<{ sent: boolean; error?: string }> {
-  const apiKey = cleanEnv('RESEND_API_KEY');
-  const from = cleanEnv('EMAIL_FROM');
-  if (!apiKey || !from) {
-    return { sent: false, error: 'Email delivery is not configured.' };
+  if (!isEmailConfigured()) {
+    return { sent: false, error: 'Email delivery is not configured yet.' };
   }
 
   const safeName = escapeHtml(userName || 'there');
   const safeUrl = escapeHtml(resetUrl);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const res = await sendResendWithRetry({
+    context: 'password-reset',
+    toEmail,
+    subject: 'Reset your NariShield password',
+    text: [
+      `Hello ${userName || 'there'},`,
+      '',
+      'We received a request to reset your NariShield password.',
+      'Open this link within 15 minutes to choose a new password:',
+      resetUrl,
+      '',
+      'If you did not request this, you can safely ignore this email.',
+    ].join('\n'),
+    html: [
+      `<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#1F181D;max-width:480px;margin:0 auto;padding:24px;">`,
+      `<h2 style="margin:0 0 12px;color:#8B1A4A;">Reset your NariShield password</h2>`,
+      `<p>Hello ${safeName},</p>`,
+      `<p>We received a request to reset your NariShield password. This link expires in 15 minutes.</p>`,
+      `<p style="margin:24px 0;"><a href="${safeUrl}" style="display:inline-block;background:#8B1A4A;color:#FFFFFF;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:600;">Reset Password</a></p>`,
+      `<p style="font-size:13px;color:#655A62;">If you did not request this change, you can safely ignore this email.</p>`,
+      `</div>`,
+    ].join(''),
+  });
 
-  try {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from,
-        to: [toEmail],
-        subject: 'Reset your NariShield password',
-        text: [
-          `Hello ${userName || 'there'},`,
-          '',
-          'We received a request to reset your NariShield password.',
-          'Open this link within 15 minutes to choose a new password:',
-          resetUrl,
-          '',
-          'If you did not request this, you can safely ignore this email.',
-        ].join('\n'),
-        html: [
-          `<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#1F181D;max-width:480px;margin:0 auto;padding:24px;">`,
-          `<h2 style="margin:0 0 12px;color:#8B1A4A;">Reset your NariShield password</h2>`,
-          `<p>Hello ${safeName},</p>`,
-          `<p>We received a request to reset your NariShield password. This link expires in 15 minutes.</p>`,
-          `<p style="margin:24px 0;"><a href="${safeUrl}" style="display:inline-block;background:#8B1A4A;color:#FFFFFF;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:600;">Reset Password</a></p>`,
-          `<p style="font-size:13px;color:#655A62;">If you did not request this change, you can safely ignore this email.</p>`,
-          `</div>`,
-        ].join(''),
-      }),
-      signal: controller.signal,
-    });
-
-    if (!res.ok) {
-      return { sent: false, error: `Email service rejected request (HTTP ${res.status}).` };
-    }
-    return { sent: true };
-  } catch {
-    return { sent: false, error: 'Could not reach the email delivery service.' };
-  } finally {
-    clearTimeout(timeout);
+  if (!res.ok) {
+    return { sent: false, error: 'Could not send reset email automatically right now.' };
   }
+  return { sent: true };
 }
 
 function normalizePhoneDigits(raw?: string | null): string {
@@ -526,6 +1132,8 @@ function sanitizeInAppAlert(a: InAppAlertRecord) {
     note: a.note,
     location: a.location,
     read: a.read,
+    deliveredAt: a.deliveredAt ?? null,
+    openedAt: a.openedAt ?? null,
     createdAt: a.createdAt,
     updatedAt: a.updatedAt,
   };
@@ -539,11 +1147,10 @@ async function sendAlertEmail(params: {
   triggerSource?: TriggerSource;
   note?: string;
   location: SosEventRecord['location'];
+  dedupeKey?: string;
 }): Promise<{ status: 'sent' | 'failed'; errorDetail: string | null }> {
-  const apiKey = cleanEnv('RESEND_API_KEY');
-  const from = cleanEnv('EMAIL_FROM');
-  if (!apiKey || !from) {
-    return { status: 'failed', errorDetail: 'Email delivery is not configured on the server.' };
+  if (!isEmailConfigured()) {
+    return { status: 'failed', errorDetail: 'Email alerts are not set up yet.' };
   }
   if (!EMAIL_RE.test(params.toEmail)) {
     return { status: 'failed', errorDetail: 'Invalid recipient email address.' };
@@ -620,33 +1227,341 @@ async function sendAlertEmail(params: {
     `</div>`,
   ].join('');
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6000);
-  try {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from,
-        to: [params.toEmail],
-        subject,
-        text: textLines.join('\n'),
-        html,
-      }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      return { status: 'failed', errorDetail: `Email service rejected request (HTTP ${res.status}).` };
-    }
-    return { status: 'sent', errorDetail: null };
-  } catch {
-    return { status: 'failed', errorDetail: 'Email delivery timed out or could not be reached.' };
-  } finally {
-    clearTimeout(timeout);
+  const outcome = await sendResendWithRetry({
+    context: `alert-${kind}`,
+    toEmail: params.toEmail,
+    subject,
+    text: textLines.join('\n'),
+    html,
+    idempotencyKey: params.dedupeKey,
+  });
+
+  if (!outcome.ok) {
+    return {
+      status: 'failed',
+      errorDetail: outcome.errorDetail || 'Email provider rejection — use WhatsApp or SMS below.',
+    };
   }
+  return { status: 'sent', errorDetail: null };
+}
+
+// ── FCM Push Notification Engine ────────────────────────────────────────────
+const dispatchedFcmKeys = new Map<string, number>();
+
+function rememberFcmDispatched(key: string) {
+  dispatchedFcmKeys.set(key, Date.now());
+  if (dispatchedFcmKeys.size > 4000) {
+    const oldest = dispatchedFcmKeys.keys().next().value;
+    if (oldest) dispatchedFcmKeys.delete(oldest);
+  }
+}
+
+function createPushAckToken(alertId: string, recipientUserId: string): string {
+  const payload = `${alertId}:${recipientUserId}`;
+  const sig = crypto.createHmac('sha256', JWT_SECRET).update(payload).digest('base64url');
+  return `${alertId}.${recipientUserId}.${sig}`;
+}
+
+function verifyPushAckToken(token: string): { alertId: string; recipientUserId: string } | null {
+  if (!isString(token)) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [alertId, recipientUserId, sig] = parts;
+  if (!alertId || !recipientUserId || !sig) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`${alertId}:${recipientUserId}`)
+    .digest('base64url');
+  if (!safeEqualString(sig, expectedSig)) return null;
+  return { alertId, recipientUserId };
+}
+
+function isPermanentInvalidFcmTokenError(code: string, message = ''): boolean {
+  return (
+    code === 'messaging/registration-token-not-registered' ||
+    code === 'messaging/invalid-registration-token' ||
+    code === 'messaging/invalid-argument' ||
+    code === 'messaging/invalid-registration-argument' ||
+    /not a valid FCM registration token/i.test(message)
+  );
+}
+
+function isTransientFcmError(code: string): boolean {
+  return (
+    code === 'messaging/internal-error' ||
+    code === 'messaging/server-unavailable' ||
+    code === 'messaging/unavailable' ||
+    code === 'messaging/quota-exceeded'
+  );
+}
+
+function getActiveFcmTokensForUser(userId: string): FcmTokenRecord[] {
+  const list: FcmTokenRecord[] = [];
+  for (const t of fcmTokensById.values()) {
+    if (t.userId === userId && t.active) {
+      list.push(t);
+    }
+  }
+  return list.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+}
+
+async function sendSingleFcmWithRetry(params: {
+  tokenRecord: FcmTokenRecord;
+  message: FcmMessage;
+  dedupeKey?: string;
+}): Promise<{ accepted: boolean; expired: boolean; errorDetail: string | null }> {
+  if (!firebaseAdminMessaging) {
+    return {
+      accepted: false,
+      expired: false,
+      errorDetail: 'Push notification service is not initialized.',
+    };
+  }
+  if (params.dedupeKey && dispatchedFcmKeys.has(params.dedupeKey)) {
+    return { accepted: true, expired: false, errorDetail: null };
+  }
+
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await firebaseAdminMessaging.send(params.message);
+      if (params.dedupeKey) rememberFcmDispatched(params.dedupeKey);
+      fcmPermissionIssue = false;
+      return { accepted: true, expired: false, errorDetail: null };
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code: unknown }).code)
+          : '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+
+      if (
+        code === 'messaging/mismatched-credential' ||
+        /PERMISSION_DENIED|cloudmessaging\.messages\.create/i.test(rawMsg)
+      ) {
+        fcmPermissionIssue = true;
+        console.debug(
+          `[FCM Push] IAM permission note on project "${firebaseProjectId}" (grant Cloud Messaging Admin in GCP IAM to enable closed-app push): ${scrubProviderSecrets(rawMsg)}`
+        );
+        return {
+          accepted: false,
+          expired: false,
+          errorDetail: 'Backend IAM authorization failure: Cloud messaging permission is not activated on the Firebase project.',
+        };
+      }
+
+      if (isPermanentInvalidFcmTokenError(code, rawMsg)) {
+        params.tokenRecord.active = false;
+        params.tokenRecord.lastError = code;
+        params.tokenRecord.updatedAt = new Date().toISOString();
+        await persistFcmToken(params.tokenRecord);
+        console.info(
+          `[FCM Push] Deactivated expired/invalid device token (${params.tokenRecord.deviceLabel}): ${code}`
+        );
+        return {
+          accepted: false,
+          expired: true,
+          errorDetail: 'Missing or invalid FCM token: Device registration expired or was invalid (cleaned up).',
+        };
+      }
+
+      console.warn(
+        `[FCM Push] Send failed (attempt ${attempt}/${maxAttempts}, device=${params.tokenRecord.deviceLabel}, code=${code || 'unknown'}): ${scrubProviderSecrets(rawMsg)}`
+      );
+
+      if (!isTransientFcmError(code) || attempt === maxAttempts) {
+        return {
+          accepted: false,
+          expired: false,
+          errorDetail: 'Push notification could not be sent to this device right now.',
+        };
+      }
+      await new Promise((r) => setTimeout(r, 350 * attempt));
+    }
+  }
+
+  return {
+    accepted: false,
+    expired: false,
+    errorDetail: 'Push notification could not be sent right now.',
+  };
+}
+
+async function dispatchEmergencyFcmToUser(params: {
+  recipientUser: UserRecord;
+  contactName: string;
+  contactPhone: string;
+  contactEmail?: string | null;
+  relationship: string;
+  senderName: string;
+  kind: 'sos' | 'location' | 'test';
+  alertId: string;
+  triggerSource?: TriggerSource;
+  note?: string;
+  location?: SosEventRecord['location'] | null;
+  dedupeScope: string;
+  isTest?: boolean;
+}): Promise<NotificationAttempt[]> {
+  const now = new Date().toISOString();
+
+  if (params.recipientUser.pushAlertsEnabled === false && !params.isTest) {
+    return [
+      {
+        contactName: params.contactName,
+        contactPhone: params.contactPhone,
+        contactEmail: params.contactEmail ?? null,
+        relationship: params.relationship,
+        provider: 'fcm',
+        status: 'failed',
+        errorDetail: 'Browser/device notification permission paused by recipient.',
+        alertId: params.alertId,
+        attemptedAt: now,
+      },
+    ];
+  }
+
+  const tokens = getActiveFcmTokensForUser(params.recipientUser.id);
+  if (tokens.length === 0) {
+    return [
+      {
+        contactName: params.contactName,
+        contactPhone: params.contactPhone,
+        contactEmail: params.contactEmail ?? null,
+        relationship: params.relationship,
+        provider: 'fcm',
+        status: 'failed',
+        errorDetail: 'Missing FCM token: Recipient has not enabled notifications on their device.',
+        alertId: params.alertId,
+        attemptedAt: now,
+      },
+    ];
+  }
+
+  const isSos = params.kind === 'sos' || params.kind === 'test';
+  const hideDetails = params.recipientUser.pushLockScreenDetails === false && !params.isTest;
+  const loc = params.location;
+  const hasCoords = Boolean(loc?.available && loc.latitude != null && loc.longitude != null);
+  const latStr = hasCoords ? loc!.latitude!.toFixed(5) : '';
+  const lngStr = hasCoords ? loc!.longitude!.toFixed(5) : '';
+  const mapUrl = hasCoords ? `https://www.google.com/maps?q=${loc!.latitude!.toFixed(6)},${loc!.longitude!.toFixed(6)}` : '';
+  const timeShort = new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  const title =
+    params.kind === 'test'
+      ? 'TEST SOS ALERT — NariShield'
+      : params.kind === 'sos'
+        ? hideDetails
+          ? 'URGENT SOS ALERT — NariShield'
+          : `URGENT SOS from ${params.senderName}`
+        : hideDetails
+          ? 'Safety Update — NariShield'
+          : `Live location from ${params.senderName}`;
+
+  let body: string;
+  if (params.kind === 'test') {
+    body = `Background emergency push is working on your device (${timeShort}). No action needed.`;
+  } else if (hideDetails) {
+    body = 'A trusted contact sent an emergency alert. Unlock and open NariShield to view details.';
+  } else {
+    const parts: string[] = [];
+    if (params.note?.trim()) parts.push(params.note.trim().slice(0, 100));
+    if (hasCoords) parts.push(`GPS: ${latStr}, ${lngStr}`);
+    else if (isSos) parts.push('Location pending — tap to open SOS details');
+    parts.push(`Sent ${timeShort}`);
+    body = parts.join(' · ');
+  }
+
+  const deepUrl = `/?view=alerts&alertId=${encodeURIComponent(params.alertId)}`;
+  const ackToken = createPushAckToken(params.alertId, params.recipientUser.id);
+  const tone = params.recipientUser.pushTone ?? 'siren';
+  const vibrate = params.recipientUser.pushVibrate !== false;
+
+  return Promise.all(
+    tokens.map(async (tok): Promise<NotificationAttempt> => {
+      const dedupeKey = `${params.dedupeScope}:${params.recipientUser.id}:${tok.id}`;
+      const dataPayload: Record<string, string> = {
+        alertId: params.alertId,
+        ackToken,
+        kind: params.kind,
+        title,
+        body,
+        senderName: hideDetails ? 'Trusted contact' : params.senderName,
+        relationship: params.relationship,
+        time: now,
+        url: deepUrl,
+        mapUrl: hideDetails ? '' : mapUrl,
+        tone,
+        vibrate: vibrate ? '1' : '0',
+        urgent: isSos ? '1' : '0',
+        hideDetails: hideDetails ? '1' : '0',
+      };
+
+      const message: FcmMessage =
+        tok.platform === 'android'
+          ? {
+              token: tok.token,
+              notification: { title, body },
+              data: dataPayload,
+              android: {
+                priority: 'high',
+                ttl: isSos ? 300 * 1000 : 120 * 1000,
+                notification: {
+                  channelId: isSos ? 'narishield_sos_urgent' : 'narishield_updates',
+                  sound: isSos ? 'narishield_sos' : 'default',
+                  visibility: hideDetails ? 'private' : 'public',
+                  priority: isSos ? 'max' : 'high',
+                  defaultVibrateTimings: false,
+                  vibrateTimingsMillis: vibrate
+                    ? isSos
+                      ? [0, 500, 150, 500, 150, 700]
+                      : [0, 180, 90, 180]
+                    : [0],
+                  clickAction: 'OPEN_SOS_ALERT',
+                  tag: `narishield-${params.kind}-${params.alertId}`,
+                },
+              },
+            }
+          : {
+              // WebPush uses data-only payload so our Service Worker always builds
+              // rich notifications (actions, vibration, requireInteraction) and triggers delivered ACK.
+              token: tok.token,
+              data: dataPayload,
+              webpush: {
+                headers: {
+                  Urgency: 'high',
+                  TTL: isSos ? '300' : '120',
+                },
+                fcmOptions: {
+                  link: deepUrl,
+                },
+              },
+            };
+
+      const outcome = await sendSingleFcmWithRetry({
+        tokenRecord: tok,
+        message,
+        dedupeKey,
+      });
+
+      const ts = new Date().toISOString();
+      return {
+        contactName: params.contactName,
+        contactPhone: params.contactPhone,
+        contactEmail: params.contactEmail ?? null,
+        relationship: params.relationship,
+        provider: 'fcm',
+        status: outcome.accepted ? 'accepted' : 'failed',
+        errorDetail: outcome.errorDetail,
+        alertId: params.alertId,
+        tokenId: tok.id,
+        deviceLabel: tok.deviceLabel,
+        acceptedAt: outcome.accepted ? ts : null,
+        deliveredAt: null,
+        openedAt: null,
+        attemptedAt: ts,
+      };
+    })
+  );
 }
 
 // In-memory sliding-window rate limiter for authentication routes
@@ -671,19 +1586,6 @@ function isRateLimited(bucket: string, key: string, maxRequests: number, windowM
 
 function getClientIp(req: Request): string {
   return String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
-}
-
-function cleanEnv(name: string): string {
-  const raw = process.env[name];
-  if (!raw) return '';
-  let trimmed = raw.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    trimmed = trimmed.slice(1, -1).trim();
-  }
-  return trimmed;
 }
 
 function cleanFromNumber(): string {
@@ -1114,7 +2016,7 @@ function expireStaleWaitingLink(contact: ContactRecord): boolean {
     contact.telegramLinkExpiresAt = null;
     contact.telegramError = 'Connection link expired before Telegram confirmation. Click Reconnect Telegram to try again.';
     contact.updatedAt = new Date().toISOString();
-    saveStore();
+    void persistContact(contact);
     return true;
   }
   return false;
@@ -1221,7 +2123,7 @@ async function processTelegramStartCommand(
     target.telegramLinkExpiresAt = null;
     target.telegramError = 'Connection link expired. Click Reconnect Telegram to generate a new link.';
     target.updatedAt = new Date().toISOString();
-    saveStore();
+    await persistContact(target);
     if (replyEnabled) {
       await dispatchTelegramMessage(
         chatId,
@@ -1247,7 +2149,7 @@ async function processTelegramStartCommand(
     target.telegramLinkExpiresAt = null;
     target.telegramError = 'This Telegram account is already linked to another contact in your list.';
     target.updatedAt = new Date().toISOString();
-    saveStore();
+    await persistContact(target);
     if (replyEnabled) {
       await dispatchTelegramMessage(
         chatId,
@@ -1272,7 +2174,7 @@ async function processTelegramStartCommand(
   target.telegramLinkExpiresAt = null;
   target.telegramError = null;
   target.updatedAt = nowIso;
-  saveStore();
+  await persistContact(target);
 
   const owner = usersById.get(target.userId);
   const ownerName = owner?.name ?? 'your contact';
@@ -1383,7 +2285,7 @@ async function syncTelegramLinksFromUpdates(force = false): Promise<void> {
             }
           }
         }
-        if (advancedOffset) saveStore();
+        if (advancedOffset) await persistAppState();
 
         if (json.result.length < 100) break;
       }
@@ -1564,7 +2466,7 @@ async function dispatchSms(
 }
 
 function generateToken(user: UserRecord): string {
-  return jwt.sign({ id: user.id, tv: user.tokenVersion ?? 0 }, JWT_SECRET, { expiresIn: '7d' });
+  return jwt.sign({ id: user.id, tv: user.tokenVersion ?? 0 }, JWT_SECRET);
 }
 
 function parseFiniteCoord(raw: unknown, maxAbs: number): number | null {
@@ -1637,15 +2539,85 @@ app.use(
   })
 );
 
+function readSessionCookie(req: Request): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (key === SESSION_COOKIE_NAME) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string) {
+  const secure = isHttpsRequest(req);
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    path: '/',
+    maxAge: SESSION_MAX_AGE_MS,
+    sameSite: secure ? 'none' : 'lax',
+    secure,
+  });
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const secure = isHttpsRequest(req);
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    path: '/',
+    sameSite: secure ? 'none' : 'lax',
+    secure,
+  });
+}
+
 // ── Auth middleware ──────────────────────────────────────────────────────────
 function protect(req: AuthRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  let token = '';
+  let usedCookie = false;
+  if (header && header.startsWith('Bearer ')) {
+    token = header.slice(7).trim();
+  } else {
+    token = readSessionCookie(req) ?? '';
+    usedCookie = Boolean(token);
+  }
+
+  if (!token) {
     return res.status(401).json({ success: false, message: 'Access denied. Please sign in.' });
   }
-  const token = header.slice(7).trim();
-  if (!token) {
-    return res.status(401).json({ success: false, message: 'Access denied. Missing session token.' });
+
+  // CSRF check when mutating endpoints rely solely on session cookies
+  if (
+    usedCookie &&
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    req.method !== 'OPTIONS'
+  ) {
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader) {
+      try {
+        const originHost = new URL(originHeader).host;
+        const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+        if (expectedHost && originHost !== expectedHost) {
+          return res.status(403).json({ success: false, message: 'Cross-origin mutation blocked.' });
+        }
+      } catch {
+        return res.status(403).json({ success: false, message: 'Invalid request origin.' });
+      }
+    }
   }
 
   try {
@@ -1668,19 +2640,57 @@ function protect(req: AuthRequest, res: Response, next: NextFunction) {
 }
 
 // ── Core Health Route ────────────────────────────────────────────────────────
-app.get('/api/health', (_req, res) => {
+let lastManualMongoRetryAt = 0;
+app.get('/api/health', async (req, res) => {
+  if (req.query.reconnect === '1' && !mongoConnected && cleanEnv('MONGO_URI')) {
+    const now = Date.now();
+    if (now - lastManualMongoRetryAt > 5000) {
+      lastManualMongoRetryAt = now;
+      await initMongoStore();
+    }
+  }
+  const fbCfg = resolveFirebaseClientConfig();
   res.json({
     success: true,
     service: 'NariShield API',
     status: 'healthy',
-    storage: 'local-persistent',
+    storage: mongoConnected ? 'mongodb' : 'local-persistent',
+    database: mongoDb ? mongoDb.databaseName : null,
+    mongoConfigured: Boolean(cleanEnv('MONGO_URI')),
+    mongoConnected,
+    mongoError: mongoLastError,
+    jwtSecretConfigured: ENV_JWT_CONFIGURED,
     googleAuthConfigured: Boolean(firebaseAdminAuth),
+    fcmConfigured: Boolean(firebaseAdminMessaging),
+    fcmVapidConfigured: Boolean(fbCfg.vapidKey),
+    fcmPermissionIssue,
+    firebaseProjectId: fbCfg.projectId || null,
+    firebaseRequestedProjectId: fbCfg.requestedProjectId || null,
+    firebasePendingWebConfig: fbCfg.pendingWebConfig,
     emailConfigured: isEmailConfigured(),
     smsConfigured: isTwilioConfigured(),
     smsSidValid: isValidTwilioSid(cleanEnv('TWILIO_ACCOUNT_SID')),
     smsFromValid: isValidFromNumber(cleanFromNumber()),
     telegramConfigured: isTelegramConfigured(),
     telegramTokenValid: isValidTelegramToken(cleanEnv('TELEGRAM_BOT_TOKEN')),
+  });
+});
+
+app.get('/api/auth/firebase-config', (_req, res) => {
+  const cfg = resolveFirebaseClientConfig();
+  res.json({
+    success: true,
+    pendingWebConfig: cfg.pendingWebConfig,
+    requestedProjectId: cfg.requestedProjectId,
+    config: {
+      projectId: cfg.projectId,
+      apiKey: cfg.apiKey,
+      authDomain: cfg.authDomain,
+      appId: cfg.appId,
+      storageBucket: cfg.storageBucket,
+      messagingSenderId: cfg.messagingSenderId,
+      vapidKey: cfg.vapidKey,
+    },
   });
 });
 
@@ -1982,10 +2992,13 @@ app.post('/api/location/share', protect, async (req: AuthRequest, res: Response)
   const telegramReady = isTelegramConfigured();
 
   let inAppCount = 0;
+  let fcmAcceptedCount = 0;
   let emailCount = 0;
   let telegramCount = 0;
   const tasks: Promise<void>[] = [];
+  const shareBatchId = crypto.randomUUID();
 
+  const createdAlerts: InAppAlertRecord[] = [];
   for (const c of userContacts) {
     const matchedUser = findMatchingUserForContact(c);
     if (matchedUser) {
@@ -2006,7 +3019,25 @@ app.post('/api/location/share', protect, async (req: AuthRequest, res: Response)
         updatedAt: nowIso,
       };
       inAppAlertsById.set(alertRecord.id, alertRecord);
+      createdAlerts.push(alertRecord);
       inAppCount += 1;
+
+      tasks.push(
+        dispatchEmergencyFcmToUser({
+          recipientUser: matchedUser,
+          contactName: c.name,
+          contactPhone: c.phone,
+          contactEmail: c.email ?? null,
+          relationship: c.relationship,
+          senderName: user.name,
+          kind: 'location',
+          alertId: alertRecord.id,
+          location: locationPayload,
+          dedupeScope: `loc:${shareBatchId}`,
+        }).then((fcmAttempts) => {
+          fcmAcceptedCount += fcmAttempts.filter((a) => a.status === 'accepted').length;
+        })
+      );
     }
 
     if (emailReady && c.email) {
@@ -2017,6 +3048,7 @@ app.post('/api/location/share', protect, async (req: AuthRequest, res: Response)
           senderName: user.name,
           kind: 'location',
           location: locationPayload,
+          dedupeKey: `loc:${shareBatchId}:${c.email.toLowerCase()}`,
         }).then((out) => {
           if (out.status === 'sent') emailCount += 1;
         })
@@ -2032,28 +3064,310 @@ app.post('/api/location/share', protect, async (req: AuthRequest, res: Response)
     }
   }
 
-  if (inAppCount > 0) saveStore();
+  if (createdAlerts.length > 0) {
+    await Promise.all(createdAlerts.map((a) => persistInAppAlert(a)));
+  }
   await Promise.allSettled(tasks);
 
   const channels: string[] = [];
   if (inAppCount > 0) channels.push(`In-App (${inAppCount})`);
+  if (fcmAcceptedCount > 0) channels.push(`Push (${fcmAcceptedCount})`);
   if (emailCount > 0) channels.push(`Email (${emailCount})`);
   if (telegramCount > 0) channels.push(`Telegram (${telegramCount})`);
 
   if (channels.length === 0) {
     return res.status(400).json({
       success: false,
-      message: 'No contacts have an email, NariShield account, or linked Telegram yet. Add their email in Contacts for instant alerts.',
+      message: 'No contacts have a NariShield account, email, or linked Telegram yet. Add their details in Contacts or send via SMS/WhatsApp.',
     });
   }
 
   return res.status(200).json({
     success: true,
     inAppCount,
+    fcmAcceptedCount,
     emailCount,
     telegramCount,
     message: `Live location sent via ${channels.join(' · ')}.`,
   });
+});
+
+// ── FCM Push Notification Registration, Testing & Delivery Lifecycle Routes ──
+const FCM_TOKEN_RE = /^[A-Za-z0-9:_-]{32,512}$/;
+
+app.get('/api/notifications/devices', protect, (req: AuthRequest, res: Response) => {
+  const devices = getActiveFcmTokensForUser(req.user!.id).map((d) => ({
+    id: d.id,
+    platform: d.platform,
+    deviceLabel: d.deviceLabel,
+    tokenPreview: d.token ? `...${d.token.slice(-8)}` : undefined,
+    active: d.active,
+    lastSeenAt: d.lastSeenAt,
+    createdAt: d.createdAt,
+  }));
+  const fbCfg = resolveFirebaseClientConfig();
+  return res.status(200).json({
+    success: true,
+    fcmBackendReady: Boolean(firebaseAdminMessaging) && !fcmPermissionIssue,
+    fcmVapidConfigured: Boolean(fbCfg.vapidKey),
+    devices,
+  });
+});
+
+app.post('/api/notifications/fcm-token', protect, async (req: AuthRequest, res: Response) => {
+  const me = req.user!;
+  const rawToken = isString(req.body?.token) ? req.body.token.trim() : '';
+  if (!FCM_TOKEN_RE.test(rawToken)) {
+    return res.status(400).json({ success: false, message: 'Valid push device token is required.' });
+  }
+  const platform: 'web' | 'android' = req.body?.platform === 'android' ? 'android' : 'web';
+  const deviceLabel = cleanText(req.body?.deviceLabel, 80) || (platform === 'android' ? 'Android App' : 'Web Browser');
+  const userAgent = cleanText(req.headers['user-agent'], 180);
+  const now = new Date().toISOString();
+
+  const existingId = fcmTokenIdByValue.get(rawToken);
+  const existing = existingId ? fcmTokensById.get(existingId) : undefined;
+
+  if (existing) {
+    existing.userId = me.id;
+    existing.platform = platform;
+    existing.deviceLabel = deviceLabel;
+    existing.userAgent = userAgent;
+    existing.active = true;
+    existing.lastSeenAt = now;
+    existing.lastError = null;
+    existing.updatedAt = now;
+    await persistFcmToken(existing);
+    return res.status(200).json({
+      success: true,
+      device: {
+        id: existing.id,
+        platform: existing.platform,
+        deviceLabel: existing.deviceLabel,
+        lastSeenAt: existing.lastSeenAt,
+      },
+    });
+  }
+
+  // Cap active devices per user to 12 (prune oldest beyond limit)
+  const userDevices = getActiveFcmTokensForUser(me.id);
+  if (userDevices.length >= 12) {
+    const oldest = userDevices[userDevices.length - 1];
+    if (oldest) {
+      fcmTokensById.delete(oldest.id);
+      fcmTokenIdByValue.delete(oldest.token);
+      await deleteFcmTokenDoc(oldest.id);
+    }
+  }
+
+  const record: FcmTokenRecord = {
+    id: crypto.randomUUID(),
+    userId: me.id,
+    token: rawToken,
+    platform,
+    deviceLabel,
+    userAgent,
+    active: true,
+    lastSeenAt: now,
+    lastError: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  fcmTokensById.set(record.id, record);
+  fcmTokenIdByValue.set(record.token, record.id);
+  await persistFcmToken(record);
+
+  return res.status(201).json({
+    success: true,
+    device: {
+      id: record.id,
+      platform: record.platform,
+      deviceLabel: record.deviceLabel,
+      lastSeenAt: record.lastSeenAt,
+    },
+  });
+});
+
+app.delete('/api/notifications/fcm-token', protect, async (req: AuthRequest, res: Response) => {
+  const me = req.user!;
+  const rawToken = isString(req.body?.token) ? req.body.token.trim() : '';
+  const deviceId = isString(req.body?.deviceId) ? req.body.deviceId.trim() : '';
+
+  let target: FcmTokenRecord | undefined;
+  if (deviceId) {
+    const candidate = fcmTokensById.get(deviceId);
+    if (candidate && candidate.userId === me.id) target = candidate;
+  } else if (rawToken) {
+    const id = fcmTokenIdByValue.get(rawToken);
+    const candidate = id ? fcmTokensById.get(id) : undefined;
+    if (candidate && candidate.userId === me.id) target = candidate;
+  }
+
+  if (target) {
+    fcmTokensById.delete(target.id);
+    fcmTokenIdByValue.delete(target.token);
+    await deleteFcmTokenDoc(target.id);
+  }
+
+  return res.status(200).json({ success: true });
+});
+
+app.post('/api/notifications/test', protect, async (req: AuthRequest, res: Response) => {
+  const me = req.user!;
+  if (isRateLimited('fcm_test', me.id, 6, 60 * 1000)) {
+    return res.status(429).json({ success: false, message: 'Please wait a moment before sending another test notification.' });
+  }
+
+  const activeDevices = getActiveFcmTokensForUser(me.id);
+  if (activeDevices.length === 0) {
+    return res.status(200).json({
+      success: true,
+      mode: 'local_only',
+      acceptedCount: 0,
+      deviceCount: 0,
+      message: 'No cloud push device token registered on this browser yet. Played local emergency notification preview.',
+    });
+  }
+
+  const testAlertId = `test-${crypto.randomUUID()}`;
+  const attempts = await dispatchEmergencyFcmToUser({
+    recipientUser: me,
+    contactName: me.name,
+    contactPhone: me.phone,
+    contactEmail: me.email,
+    relationship: 'Self test',
+    senderName: me.name,
+    kind: 'test',
+    alertId: testAlertId,
+    dedupeScope: `test:${testAlertId}`,
+    isTest: true,
+  });
+
+  const acceptedCount = attempts.filter((a) => a.status === 'accepted').length;
+  const failedCount = attempts.filter((a) => a.status === 'failed').length;
+
+  return res.status(200).json({
+    success: true,
+    mode: acceptedCount > 0 ? 'fcm' : 'local_fallback',
+    acceptedCount,
+    failedCount,
+    deviceCount: activeDevices.length,
+    attempts: attempts.map((a) => ({
+      deviceLabel: a.deviceLabel,
+      status: a.status,
+      errorDetail: a.errorDetail,
+    })),
+    message:
+      acceptedCount > 0
+        ? `Emergency test push accepted for ${acceptedCount} registered device${acceptedCount === 1 ? '' : 's'}.`
+        : attempts[0]?.errorDetail || 'Cloud push could not be sent right now; played local alert preview.',
+  });
+});
+
+async function recordAlertLifecycleStage(params: {
+  alertId: string;
+  recipientUserId: string;
+  stage: 'delivered' | 'opened';
+}): Promise<InAppAlertRecord | null> {
+  const alert = inAppAlertsById.get(params.alertId);
+  if (!alert || alert.recipientUserId !== params.recipientUserId) return null;
+
+  const recipientUser = usersById.get(params.recipientUserId);
+  if (!recipientUser) return null;
+
+  let stillTrusted = false;
+  for (const c of contactsById.values()) {
+    if (c.userId === alert.senderUserId && contactMatchesUser(c, recipientUser)) {
+      stillTrusted = true;
+      break;
+    }
+  }
+  if (!stillTrusted) return null;
+
+  const now = new Date().toISOString();
+  if (!alert.deliveredAt) alert.deliveredAt = now;
+  if (params.stage === 'opened' && !alert.openedAt) {
+    alert.openedAt = now;
+    alert.read = true;
+  }
+  await persistInAppAlert(alert);
+
+  // Sync honest lifecycle status back to the sender's SosEvent notificationAttempts
+  if (alert.sosEventId) {
+    const sosEvent = sosEventsById.get(alert.sosEventId);
+    if (sosEvent) {
+      let changed = false;
+      for (const att of sosEvent.notificationAttempts) {
+        const matchesAlert =
+          att.alertId === alert.id ||
+          ((att.provider === 'fcm' || att.provider === 'inapp') &&
+            (att.contactEmail?.toLowerCase() === recipientUser.email.toLowerCase() ||
+              phonesMatch(att.contactPhone, recipientUser.phone)));
+        if (!matchesAlert || att.status === 'failed') continue;
+
+        if (params.stage === 'delivered' && (att.status === 'accepted' || att.status === 'sent')) {
+          att.status = 'delivered';
+          if (!att.deliveredAt) att.deliveredAt = now;
+          changed = true;
+        } else if (params.stage === 'opened' && att.status !== 'opened') {
+          att.status = 'opened';
+          if (!att.deliveredAt) att.deliveredAt = now;
+          if (!att.openedAt) att.openedAt = now;
+          changed = true;
+        }
+      }
+      if (changed) {
+        sosEvent.updatedAt = now;
+        await persistSosEvent(sosEvent);
+      }
+    }
+  }
+
+  return alert;
+}
+
+// HMAC-authenticated acknowledgment route used by background Service Worker when the app UI is closed
+app.post('/api/alerts/push-ack', async (req: Request, res: Response) => {
+  const ackToken = isString(req.body?.ackToken) ? req.body.ackToken.trim() : '';
+  const stage: 'delivered' | 'opened' = req.body?.stage === 'opened' ? 'opened' : 'delivered';
+  const verified = verifyPushAckToken(ackToken);
+  if (!verified) {
+    return res.status(401).json({ success: false });
+  }
+  // Ignore test notification acks gracefully
+  if (verified.alertId.startsWith('test-')) {
+    return res.status(200).json({ success: true, test: true });
+  }
+  await recordAlertLifecycleStage({
+    alertId: verified.alertId,
+    recipientUserId: verified.recipientUserId,
+    stage,
+  });
+  return res.status(200).json({ success: true });
+});
+
+app.post('/api/alerts/incoming/:id/delivered', protect, async (req: AuthRequest, res: Response) => {
+  const updated = await recordAlertLifecycleStage({
+    alertId: req.params.id,
+    recipientUserId: req.user!.id,
+    stage: 'delivered',
+  });
+  if (!updated) {
+    return res.status(404).json({ success: false, message: 'Alert not found.' });
+  }
+  return res.status(200).json({ success: true, alert: sanitizeInAppAlert(updated) });
+});
+
+app.post('/api/alerts/incoming/:id/opened', protect, async (req: AuthRequest, res: Response) => {
+  const updated = await recordAlertLifecycleStage({
+    alertId: req.params.id,
+    recipientUserId: req.user!.id,
+    stage: 'opened',
+  });
+  if (!updated) {
+    return res.status(404).json({ success: false, message: 'Alert not found.' });
+  }
+  return res.status(200).json({ success: true, alert: sanitizeInAppAlert(updated) });
 });
 
 // ── Direct In-App Alerts Routes (Strictly scoped to recipient's explicit trusted relationships) ──
@@ -2086,7 +3400,7 @@ app.get('/api/alerts/incoming', protect, (req: AuthRequest, res: Response) => {
   });
 });
 
-app.patch('/api/alerts/incoming/:id/read', protect, (req: AuthRequest, res: Response) => {
+app.patch('/api/alerts/incoming/:id/read', protect, async (req: AuthRequest, res: Response) => {
   const me = req.user!;
   const alert = inAppAlertsById.get(req.params.id);
   if (!alert || alert.recipientUserId !== me.id) {
@@ -2102,25 +3416,33 @@ app.patch('/api/alerts/incoming/:id/read', protect, (req: AuthRequest, res: Resp
   if (!stillTrusted) {
     return res.status(404).json({ success: false, message: 'Alert not found.' });
   }
-  alert.read = true;
-  saveStore();
-  return res.status(200).json({ success: true, alert: sanitizeInAppAlert(alert) });
+  const updated = await recordAlertLifecycleStage({
+    alertId: alert.id,
+    recipientUserId: me.id,
+    stage: 'opened',
+  });
+  return res.status(200).json({ success: true, alert: sanitizeInAppAlert(updated ?? alert) });
 });
 
-app.post('/api/alerts/incoming/read-all', protect, (req: AuthRequest, res: Response) => {
+app.post('/api/alerts/incoming/read-all', protect, async (req: AuthRequest, res: Response) => {
   const me = req.user!;
   const trustedSenderIds = new Set<string>();
   for (const c of contactsById.values()) {
     if (contactMatchesUser(c, me)) trustedSenderIds.add(c.userId);
   }
-  let changed = false;
+  const changedIds: string[] = [];
   for (const alert of inAppAlertsById.values()) {
     if (alert.recipientUserId === me.id && trustedSenderIds.has(alert.senderUserId) && !alert.read) {
-      alert.read = true;
-      changed = true;
+      changedIds.push(alert.id);
     }
   }
-  if (changed) saveStore();
+  if (changedIds.length > 0) {
+    await Promise.all(
+      changedIds.map((id) =>
+        recordAlertLifecycleStage({ alertId: id, recipientUserId: me.id, stage: 'opened' })
+      )
+    );
+  }
   return res.status(200).json({ success: true });
 });
 
@@ -2183,9 +3505,10 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
 
     usersById.set(user.id, user);
     usersByEmail.set(user.email, user.id);
-    saveStore();
+    await persistUser(user);
 
     const token = generateToken(user);
+    setSessionCookie(req, res, token);
     return res.status(201).json({
       success: true,
       message: 'Account created successfully.',
@@ -2229,6 +3552,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     }
 
     const token = generateToken(user);
+    setSessionCookie(req, res, token);
     return res.status(200).json({
       success: true,
       message: 'Signed in successfully.',
@@ -2253,7 +3577,11 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
     }
 
     const idToken = isString(req.body?.idToken) ? req.body.idToken.trim() : '';
-    if (!idToken || idToken.length > 8192) {
+    if (
+      !idToken ||
+      idToken.length > 8192 ||
+      !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(idToken)
+    ) {
       return res.status(400).json({ success: false, message: 'Valid Google sign-in token is required.' });
     }
 
@@ -2266,14 +3594,12 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
           ? String((verifyErr as { code: unknown }).code)
           : '';
       const errMsg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
-      console.warn('Firebase verifyIdToken failed:', errCode || 'unknown', errMsg.slice(0, 220));
 
       // Fallback strictly verifies RS256 signature against Google's x509 certs (handles minor iat clock skew)
       try {
         decoded = await verifyFirebaseIdTokenWithCerts(idToken, firebaseProjectId);
       } catch (fallbackErr) {
         const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-        console.warn('Fallback cert verification failed:', fbMsg.slice(0, 220));
 
         if (errCode === 'auth/id-token-expired' || /expired/i.test(fbMsg)) {
           return res.status(401).json({
@@ -2339,7 +3665,7 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
       user.googleId = googleUid;
       user.isVerified = true;
       user.updatedAt = now;
-      saveStore();
+      await persistUser(user);
     } else {
       isNewUser = true;
       const rawName =
@@ -2371,10 +3697,11 @@ app.post('/api/auth/google', async (req: Request, res: Response) => {
       };
       usersById.set(user.id, user);
       usersByEmail.set(user.email, user.id);
-      saveStore();
+      await persistUser(user);
     }
 
     const token = generateToken(user);
+    setSessionCookie(req, res, token);
     return res.status(isNewUser ? 201 : 200).json({
       success: true,
       isNewUser,
@@ -2418,7 +3745,7 @@ app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
       user.resetPasswordTokenHash = sha256Hex(rawToken);
       user.resetPasswordExpiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS).toISOString();
       user.updatedAt = new Date().toISOString();
-      saveStore();
+      await persistUser(user);
 
       const resetUrl = `${resolveAppOrigin(req)}/?resetToken=${encodeURIComponent(rawToken)}`;
       await sendPasswordResetEmail(user.email, user.name, resetUrl);
@@ -2494,7 +3821,7 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
         user.resetPasswordTokenHash = null;
         user.resetPasswordExpiresAt = null;
         user.updatedAt = new Date().toISOString();
-        saveStore();
+        await persistUser(user);
       }
       return res.status(400).json({
         success: false,
@@ -2507,7 +3834,7 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
     user.resetPasswordTokenHash = null;
     user.resetPasswordExpiresAt = null;
     user.updatedAt = new Date().toISOString();
-    saveStore();
+    await persistUser(user);
 
     return res.status(200).json({
       success: true,
@@ -2519,13 +3846,16 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
 });
 
 app.get('/api/auth/me', protect, (req: AuthRequest, res: Response) => {
+  const token = generateToken(req.user!);
+  setSessionCookie(req, res, token);
   return res.status(200).json({
     success: true,
+    token,
     user: sanitizeUser(req.user!),
   });
 });
 
-app.put('/api/auth/profile', protect, (req: AuthRequest, res: Response) => {
+app.put('/api/auth/profile', protect, async (req: AuthRequest, res: Response) => {
   const user = req.user!;
   const name = req.body?.name !== undefined ? cleanText(req.body.name, 50) : user.name;
   const phone =
@@ -2535,6 +3865,10 @@ app.put('/api/auth/profile', protect, (req: AuthRequest, res: Response) => {
   const shakeDetect = req.body?.shakeDetect;
   const dropDetect = req.body?.dropDetect;
   const motionSensitivity = req.body?.motionSensitivity;
+  const pushAlertsEnabled = req.body?.pushAlertsEnabled;
+  const pushTone = req.body?.pushTone;
+  const pushVibrate = req.body?.pushVibrate;
+  const pushLockScreenDetails = req.body?.pushLockScreenDetails;
 
   if (name.length < 2) {
     return res.status(400).json({ success: false, message: 'Full name must be at least 2 characters.' });
@@ -2569,8 +3903,20 @@ app.put('/api/auth/profile', protect, (req: AuthRequest, res: Response) => {
   if (motionSensitivity === 'low' || motionSensitivity === 'balanced' || motionSensitivity === 'high') {
     user.motionSensitivity = motionSensitivity;
   }
+  if (typeof pushAlertsEnabled === 'boolean') {
+    user.pushAlertsEnabled = pushAlertsEnabled;
+  }
+  if (pushTone === 'siren' || pushTone === 'urgent_chime' || pushTone === 'gentle') {
+    user.pushTone = pushTone;
+  }
+  if (typeof pushVibrate === 'boolean') {
+    user.pushVibrate = pushVibrate;
+  }
+  if (typeof pushLockScreenDetails === 'boolean') {
+    user.pushLockScreenDetails = pushLockScreenDetails;
+  }
   user.updatedAt = new Date().toISOString();
-  saveStore();
+  await persistUser(user);
 
   return res.status(200).json({
     success: true,
@@ -2604,16 +3950,23 @@ app.put('/api/auth/password', protect, async (req: AuthRequest, res: Response) =
     user.resetPasswordTokenHash = null;
     user.resetPasswordExpiresAt = null;
     user.updatedAt = new Date().toISOString();
-    saveStore();
+    await persistUser(user);
+    const nextToken = generateToken(user);
+    setSessionCookie(req, res, nextToken);
     return res.status(200).json({
       success: true,
       message: 'Password updated successfully.',
-      token: generateToken(user),
+      token: nextToken,
       user: sanitizeUser(user),
     });
   } catch {
     return res.status(500).json({ success: false, message: 'Failed to update password.' });
   }
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  clearSessionCookie(req, res);
+  return res.status(200).json({ success: true, message: 'Signed out.' });
 });
 
 // ── Contacts Routes ──────────────────────────────────────────────────────────
@@ -2630,7 +3983,7 @@ app.get('/api/contacts', protect, (req: AuthRequest, res: Response) => {
   return res.status(200).json({ success: true, count: contacts.length, contacts });
 });
 
-app.post('/api/contacts', protect, (req: AuthRequest, res: Response) => {
+app.post('/api/contacts', protect, async (req: AuthRequest, res: Response) => {
   const name = cleanText(req.body?.name, 50);
   const phone = cleanText(req.body?.phone, 20).replace(/[\s-]/g, '');
   const rawEmail = req.body?.email !== undefined ? cleanText(req.body.email, 120).toLowerCase() : '';
@@ -2670,12 +4023,12 @@ app.post('/api/contacts', protect, (req: AuthRequest, res: Response) => {
     updatedAt: now,
   };
   contactsById.set(contact.id, contact);
-  saveStore();
+  await persistContact(contact);
 
   return res.status(201).json({ success: true, message: 'Contact added.', contact: sanitizeContact(contact) });
 });
 
-app.put('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
+app.put('/api/contacts/:id', protect, async (req: AuthRequest, res: Response) => {
   const id = req.params.id;
   const contact = contactsById.get(id);
   if (!contact || contact.userId !== req.user!.id) {
@@ -2729,7 +4082,7 @@ app.put('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
     contact.telegramError = 'Phone number changed — reconnect Telegram for the new number.';
   }
   contact.updatedAt = new Date().toISOString();
-  saveStore();
+  await persistContact(contact);
 
   return res.status(200).json({ success: true, message: 'Contact updated.', contact: sanitizeContact(contact) });
 });
@@ -2758,7 +4111,7 @@ app.post('/api/contacts/:id/telegram/link', protect, async (req: AuthRequest, re
   contact.telegramStatus = 'waiting';
   contact.telegramError = null;
   contact.updatedAt = new Date().toISOString();
-  saveStore();
+  await persistContact(contact);
 
   const deepLink = `https://t.me/${encodeURIComponent(botInfo.botUsername)}?start=${encodeURIComponent(rawToken)}`;
 
@@ -2807,7 +4160,7 @@ app.get('/api/contacts/:id/telegram/status', protect, async (req: AuthRequest, r
 });
 
 // Disconnect Telegram from a contact (keeps phone/SMS/WhatsApp untouched)
-app.delete('/api/contacts/:id/telegram', protect, (req: AuthRequest, res: Response) => {
+app.delete('/api/contacts/:id/telegram', protect, async (req: AuthRequest, res: Response) => {
   const contact = contactsById.get(req.params.id);
   if (!contact || contact.userId !== req.user!.id) {
     return res.status(404).json({ success: false, message: 'Contact not found.' });
@@ -2822,7 +4175,7 @@ app.delete('/api/contacts/:id/telegram', protect, (req: AuthRequest, res: Respon
   contact.telegramLinkExpiresAt = null;
   contact.telegramError = null;
   contact.updatedAt = new Date().toISOString();
-  saveStore();
+  await persistContact(contact);
 
   return res.status(200).json({
     success: true,
@@ -2831,7 +4184,7 @@ app.delete('/api/contacts/:id/telegram', protect, (req: AuthRequest, res: Respon
   });
 });
 
-app.delete('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
+app.delete('/api/contacts/:id', protect, async (req: AuthRequest, res: Response) => {
   const id = req.params.id;
   const contact = contactsById.get(id);
   if (!contact || contact.userId !== req.user!.id) {
@@ -2839,7 +4192,7 @@ app.delete('/api/contacts/:id', protect, (req: AuthRequest, res: Response) => {
   }
 
   contactsById.delete(id);
-  saveStore();
+  await deleteContactDoc(id);
   return res.status(200).json({ success: true, message: 'Contact deleted.' });
 });
 
@@ -2894,10 +4247,10 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
 
   // Automatic delivery in parallel across:
   // 1) Direct In-App Alert (instant for any contact matching a NariShield user by email or phone)
-  // 2) Email Alert via Resend (for any contact with an email address)
-  // 3) Free Telegram Bot API (for contacts with telegramChatId linked)
-  // 4) Optional Twilio SMS (when configured)
-  // Records honest per-contact status; falls back to 'mock' (manual SMS/WhatsApp) otherwise.
+  // 2) Background FCM Push Notification (to all active registered devices of matched trusted contact)
+  // 3) Email Alert via Resend (with retries & deduplication; never blocks SOS)
+  // 4) Free Telegram Bot API (for contacts with telegramChatId linked)
+  // 5) Optional Twilio SMS (when configured)
   const eventId = crypto.randomUUID();
   const userContacts = Array.from(contactsById.values()).filter((c) => c.userId === userId);
   const smsBody = formatSmsBody(req.user!.name, note, triggerSource, location);
@@ -2905,14 +4258,17 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
   const telegramReady = isTelegramConfigured();
   const twilioReady = isTwilioConfigured();
 
+  const createdSosAlerts: InAppAlertRecord[] = [];
   const perContactResults = await Promise.all(
     userContacts.map(async (c): Promise<NotificationAttempt[]> => {
       const attempts: NotificationAttempt[] = [];
       const matchedUser = findMatchingUserForContact(c);
+      const channelBatchPromises: Promise<NotificationAttempt[]>[] = [];
 
       if (matchedUser) {
+        const alertId = crypto.randomUUID();
         const alertRecord: InAppAlertRecord = {
-          id: crypto.randomUUID(),
+          id: alertId,
           recipientUserId: matchedUser.id,
           senderUserId: userId,
           senderName: req.user!.name,
@@ -2924,10 +4280,13 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
           note,
           location,
           read: false,
+          deliveredAt: null,
+          openedAt: null,
           createdAt: now,
           updatedAt: now,
         };
         inAppAlertsById.set(alertRecord.id, alertRecord);
+        createdSosAlerts.push(alertRecord);
         attempts.push({
           contactName: c.name,
           contactPhone: c.phone,
@@ -2936,14 +4295,30 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
           provider: 'inapp',
           status: 'sent',
           errorDetail: null,
+          alertId,
           attemptedAt: new Date().toISOString(),
         });
+
+        channelBatchPromises.push(
+          dispatchEmergencyFcmToUser({
+            recipientUser: matchedUser,
+            contactName: c.name,
+            contactPhone: c.phone,
+            contactEmail: c.email ?? null,
+            relationship: c.relationship,
+            senderName: req.user!.name,
+            kind: 'sos',
+            alertId,
+            triggerSource,
+            note,
+            location,
+            dedupeScope: `sos:${eventId}`,
+          })
+        );
       }
 
-      const channelPromises: Promise<NotificationAttempt>[] = [];
-
       if (emailReady && c.email) {
-        channelPromises.push(
+        channelBatchPromises.push(
           sendAlertEmail({
             toEmail: c.email,
             contactName: c.name,
@@ -2952,51 +4327,62 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
             triggerSource,
             note,
             location,
-          }).then((emailOutcome) => ({
-            contactName: c.name,
-            contactPhone: c.phone,
-            contactEmail: c.email ?? null,
-            relationship: c.relationship,
-            provider: 'email' as const,
-            status: emailOutcome.status,
-            errorDetail: emailOutcome.errorDetail,
-            attemptedAt: new Date().toISOString(),
-          }))
+            dedupeKey: `sos:${eventId}:${c.email.toLowerCase()}`,
+          }).then((emailOutcome) => [
+            {
+              contactName: c.name,
+              contactPhone: c.phone,
+              contactEmail: c.email ?? null,
+              relationship: c.relationship,
+              provider: 'email' as const,
+              status: emailOutcome.status,
+              errorDetail: emailOutcome.errorDetail,
+              attemptedAt: new Date().toISOString(),
+            },
+          ])
         );
       }
 
       if (telegramReady && c.telegramChatId && c.telegramStatus === 'connected') {
-        channelPromises.push(
-          dispatchTelegramMessage(c.telegramChatId, smsBody, location).then((tgOutcome) => ({
-            contactName: c.name,
-            contactPhone: c.phone,
-            contactEmail: c.email ?? null,
-            relationship: c.relationship,
-            provider: 'telegram' as const,
-            status: tgOutcome.status,
-            errorDetail: tgOutcome.errorDetail,
-            attemptedAt: new Date().toISOString(),
-          }))
+        channelBatchPromises.push(
+          dispatchTelegramMessage(c.telegramChatId, smsBody, location).then((tgOutcome) => [
+            {
+              contactName: c.name,
+              contactPhone: c.phone,
+              contactEmail: c.email ?? null,
+              relationship: c.relationship,
+              provider: 'telegram' as const,
+              status: tgOutcome.status,
+              errorDetail: tgOutcome.errorDetail,
+              attemptedAt: new Date().toISOString(),
+            },
+          ])
         );
       }
 
       if (twilioReady) {
-        channelPromises.push(
-          dispatchSms(c.phone, smsBody).then((twOutcome) => ({
-            contactName: c.name,
-            contactPhone: c.phone,
-            contactEmail: c.email ?? null,
-            relationship: c.relationship,
-            provider: twOutcome.provider,
-            status: twOutcome.status,
-            errorDetail: twOutcome.errorDetail,
-            attemptedAt: new Date().toISOString(),
-          }))
+        channelBatchPromises.push(
+          dispatchSms(c.phone, smsBody).then((twOutcome) => [
+            {
+              contactName: c.name,
+              contactPhone: c.phone,
+              contactEmail: c.email ?? null,
+              relationship: c.relationship,
+              provider: twOutcome.provider,
+              status: twOutcome.status,
+              errorDetail: twOutcome.errorDetail,
+              attemptedAt: new Date().toISOString(),
+            },
+          ])
         );
       }
 
-      const asyncResults = await Promise.all(channelPromises);
-      attempts.push(...asyncResults);
+      const settled = await Promise.allSettled(channelBatchPromises);
+      for (const r of settled) {
+        if (r.status === 'fulfilled') {
+          attempts.push(...r.value);
+        }
+      }
 
       if (attempts.length === 0) {
         attempts.push({
@@ -3006,7 +4392,7 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
           relationship: c.relationship,
           provider: 'mock',
           status: 'sent',
-          errorDetail: 'No instant channel configured — add their email in Contacts, or send via SMS/WhatsApp below.',
+          errorDetail: 'Manual notification ready — send via WhatsApp or SMS below.',
           attemptedAt: new Date().toISOString(),
         });
       }
@@ -3031,7 +4417,10 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
   };
 
   sosEventsById.set(event.id, event);
-  saveStore();
+  await Promise.all([
+    persistSosEvent(event),
+    ...createdSosAlerts.map((a) => persistInAppAlert(a)),
+  ]);
 
   return res.status(201).json({
     success: true,
@@ -3039,6 +4428,7 @@ app.post('/api/sos', protect, async (req: AuthRequest, res: Response) => {
     emailConfigured: emailReady,
     smsConfigured: twilioReady,
     telegramConfigured: telegramReady,
+    fcmConfigured: Boolean(firebaseAdminMessaging),
     event,
   });
 });
@@ -3084,13 +4474,18 @@ app.patch('/api/sos/:id/location', protect, async (req: AuthRequest, res: Respon
   event.updatedAt = now;
 
   // Update any direct In-App SOS alerts live in real time
+  const updatedAlerts: InAppAlertRecord[] = [];
   for (const a of inAppAlertsById.values()) {
     if (a.sosEventId === event.id && a.senderUserId === req.user!.id) {
       a.location = event.location;
       a.updatedAt = now;
+      updatedAlerts.push(a);
     }
   }
-  saveStore();
+  await Promise.all([
+    persistSosEvent(event),
+    ...updatedAlerts.map((a) => persistInAppAlert(a)),
+  ]);
 
   // If initial SOS fired without GPS, also send a one-time follow-up email with coordinates
   if (wasUnavailable && isEmailConfigured()) {
@@ -3106,6 +4501,7 @@ app.patch('/api/sos/:id/location', protect, async (req: AuthRequest, res: Respon
             senderName: req.user!.name,
             kind: 'location_update',
             location: event.location,
+            dedupeKey: `sos-loc:${event.id}:${c.email!.toLowerCase()}`,
           })
         )
       );
@@ -3166,7 +4562,7 @@ app.get('/api/sos/history', protect, (req: AuthRequest, res: Response) => {
   return res.status(200).json({ success: true, count: events.length, events });
 });
 
-app.delete('/api/sos/history', protect, (req: AuthRequest, res: Response) => {
+app.delete('/api/sos/history', protect, async (req: AuthRequest, res: Response) => {
   const userId = req.user!.id;
   const deletedIds = new Set<string>();
 
@@ -3186,7 +4582,10 @@ app.delete('/api/sos/history', protect, (req: AuthRequest, res: Response) => {
         removedAlerts += 1;
       }
     }
-    saveStore();
+    await Promise.all([
+      deleteSosEventsByUser(userId),
+      deleteInAppAlertsBySosIds(userId, Array.from(deletedIds)),
+    ]);
   }
 
   return res.status(200).json({
@@ -3200,7 +4599,7 @@ app.delete('/api/sos/history', protect, (req: AuthRequest, res: Response) => {
   });
 });
 
-app.delete('/api/sos/:id', protect, (req: AuthRequest, res: Response) => {
+app.delete('/api/sos/:id', protect, async (req: AuthRequest, res: Response) => {
   const userId = req.user!.id;
   const id = req.params.id;
   const event = sosEventsById.get(id);
@@ -3216,7 +4615,10 @@ app.delete('/api/sos/:id', protect, (req: AuthRequest, res: Response) => {
       inAppAlertsById.delete(alertId);
     }
   }
-  saveStore();
+  await Promise.all([
+    deleteSosEventDoc(id),
+    deleteInAppAlertsBySosIds(userId, [id]),
+  ]);
 
   return res.status(200).json({
     success: true,
@@ -3224,7 +4626,7 @@ app.delete('/api/sos/:id', protect, (req: AuthRequest, res: Response) => {
   });
 });
 
-app.patch('/api/sos/:id/resolve', protect, (req: AuthRequest, res: Response) => {
+app.patch('/api/sos/:id/resolve', protect, async (req: AuthRequest, res: Response) => {
   const id = req.params.id;
   const event = sosEventsById.get(id);
   if (!event || event.userId !== req.user!.id) {
@@ -3245,13 +4647,18 @@ app.patch('/api/sos/:id/resolve', protect, (req: AuthRequest, res: Response) => 
   event.updatedAt = now;
 
   // Keep recipient's direct In-App SOS alert status synced in real time
+  const updatedAlerts: InAppAlertRecord[] = [];
   for (const a of inAppAlertsById.values()) {
     if (a.sosEventId === event.id && a.senderUserId === req.user!.id) {
       a.status = 'resolved';
       a.updatedAt = now;
+      updatedAlerts.push(a);
     }
   }
-  saveStore();
+  await Promise.all([
+    persistSosEvent(event),
+    ...updatedAlerts.map((a) => persistInAppAlert(a)),
+  ]);
 
   return res.status(200).json({
     success: true,
@@ -3365,6 +4772,8 @@ app.use((err: Error & { status?: number; type?: string }, _req: Request, res: Re
 
 // ── Vite dev middleware or production static assets ──────────────────────────
 async function start() {
+  await initMongoStore();
+
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');
 
@@ -3382,12 +4791,37 @@ async function start() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  let mongoRetryTimer: ReturnType<typeof setInterval> | null = null;
+  if (!mongoConnected && cleanEnv('MONGO_URI')) {
+    mongoRetryTimer = setInterval(() => {
+      if (!mongoConnected) {
+        void initMongoStore();
+      } else if (mongoRetryTimer) {
+        clearInterval(mongoRetryTimer);
+        mongoRetryTimer = null;
+      }
+    }, 30000);
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`NariShield running on http://0.0.0.0:${PORT}`);
     if (isTelegramConfigured()) {
       void fetchTelegramBotInfo(true);
     }
   });
+
+  const shutdown = () => {
+    if (mongoRetryTimer) clearInterval(mongoRetryTimer);
+    server.close(() => {
+      if (mongoClient) {
+        void mongoClient.close().finally(() => process.exit(0));
+      } else {
+        process.exit(0);
+      }
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 start().catch((err) => {

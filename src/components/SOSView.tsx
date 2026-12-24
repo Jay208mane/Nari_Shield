@@ -464,26 +464,53 @@ export function SOSView({
             }
           };
 
-          const sentRealAttempts = createdEvent.notificationAttempts.filter(
+          const deliveredOrSentAttempts = createdEvent.notificationAttempts.filter(
             (a) =>
-              (a.provider === 'inapp' || a.provider === 'email' || a.provider === 'telegram' || a.provider === 'twilio') &&
-              a.status === 'sent'
+              a.provider !== 'mock' &&
+              (a.status === 'sent' || a.status === 'delivered' || a.status === 'opened')
+          );
+          const acceptedPushAttempts = createdEvent.notificationAttempts.filter(
+            (a) => a.provider === 'fcm' && a.status === 'accepted'
           );
           const failedAttempts = createdEvent.notificationAttempts.filter((a) => a.status === 'failed');
           const manualOnlyAttempts = createdEvent.notificationAttempts.filter((a) => a.provider === 'mock');
-          const anyAutoDelivered = sentRealAttempts.length > 0;
+          const anyActiveChannel = deliveredOrSentAttempts.length > 0 || acceptedPushAttempts.length > 0;
           const anyFailed = failedAttempts.length > 0;
-          const anyNeedsManual = manualOnlyAttempts.length > 0 || (!serverSmsReady && !serverTelegramReady) || anyFailed;
-          const firstFailure = failedAttempts.find((a) => a.errorDetail)?.errorDetail;
+          const anyNeedsManual =
+            manualOnlyAttempts.length > 0 || (!serverSmsReady && !serverTelegramReady) || anyFailed;
+
+          const formatProviderName = (p: string) =>
+            p === 'inapp'
+              ? 'In-App'
+              : p === 'fcm'
+                ? 'Background Push'
+                : p === 'email'
+                  ? 'Email'
+                  : p === 'telegram'
+                    ? 'Telegram'
+                    : p === 'twilio'
+                      ? 'Twilio SMS'
+                      : 'Manual';
+
+          const activeChannelsSummary = Array.from(
+            new Set([...deliveredOrSentAttempts, ...acceptedPushAttempts].map((a) => formatProviderName(a.provider)))
+          ).join(' + ');
+
+          const safeFailureText = (raw?: string | null) => {
+            if (!raw || /\bHTTP\s*\d{3}\b|rejected request|stack|exception|validation_error/i.test(raw)) {
+              return 'Could not deliver automatically — use WhatsApp or SMS below';
+            }
+            return raw;
+          };
 
           return (
             <div className="space-y-5">
               <div
                 className={`mx-auto flex h-14 w-14 items-center justify-center rounded-2xl sm:h-16 sm:w-16 ${
-                  anyAutoDelivered ? 'bg-safe-soft text-safe' : anyFailed ? 'bg-signal-soft text-signal' : 'bg-caution-soft text-caution'
+                  anyActiveChannel ? 'bg-safe-soft text-safe' : 'bg-caution-soft text-caution'
                 }`}
               >
-                {anyAutoDelivered ? (
+                {anyActiveChannel ? (
                   <CheckCircle2 className="h-7 w-7 sm:h-8 sm:w-8" />
                 ) : (
                   <AlertTriangle className="h-7 w-7 sm:h-8 sm:w-8" />
@@ -491,13 +518,11 @@ export function SOSView({
               </div>
               <div>
                 <h1 className="font-display text-2xl font-bold text-ink">
-                  {anyAutoDelivered && !anyFailed
-                    ? 'SOS alert delivered automatically'
-                    : anyAutoDelivered && anyFailed
-                      ? 'SOS partially delivered'
-                      : anyFailed
-                        ? 'Automatic alert failed — send manually'
-                        : 'SOS alert recorded'}
+                  {anyActiveChannel && !anyFailed
+                    ? 'SOS alert active'
+                    : anyFailed || anyNeedsManual
+                      ? 'SOS alert is being processed'
+                      : 'SOS alert recorded'}
                 </h1>
                 <p className="mt-1.5 text-sm text-muted">
                   {createdEvent.location.available && createdEvent.location.latitude != null && createdEvent.location.longitude != null
@@ -512,12 +537,12 @@ export function SOSView({
                 )}
               </div>
 
-              {/* Automatic Delivery & Free Backup Panel */}
+              {/* Delivery Summary & Reliable SMS / WhatsApp Backup */}
               <div
                 className={`rounded-2xl border p-4 text-left ${
                   anyFailed
-                    ? 'border-signal/35 bg-signal-soft'
-                    : anyAutoDelivered
+                    ? 'border-caution/35 bg-caution-soft/60'
+                    : anyActiveChannel
                       ? 'border-safe/35 bg-safe-soft'
                       : 'border-plum/30 bg-plum-soft'
                 }`}
@@ -525,28 +550,16 @@ export function SOSView({
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <p
                     className={`text-xs font-semibold ${
-                      anyFailed ? 'text-signal' : anyAutoDelivered ? 'text-safe' : 'text-plum'
+                      anyFailed ? 'text-caution' : anyActiveChannel ? 'text-safe' : 'text-plum'
                     }`}
                   >
                     {anyFailed
-                      ? `Delivery failed for ${failedAttempts.length} attempt${failedAttempts.length === 1 ? '' : 's'} — use SMS / WhatsApp below`
-                      : anyAutoDelivered
-                        ? `Sent automatically via ${Array.from(
-                            new Set(
-                              sentRealAttempts.map((a) =>
-                                a.provider === 'inapp'
-                                  ? 'In-App'
-                                  : a.provider === 'email'
-                                    ? 'Email'
-                                    : a.provider === 'telegram'
-                                      ? 'Telegram'
-                                      : 'Twilio SMS'
-                              )
-                            )
-                          ).join(' + ')} (${sentRealAttempts.length})`
+                      ? 'Your SOS alert is being processed. You can also notify your trusted contacts using WhatsApp or SMS.'
+                      : anyActiveChannel
+                        ? `Dispatched via ${activeChannelsSummary} (${deliveredOrSentAttempts.length + acceptedPushAttempts.length})`
                         : serverTelegramReady
-                          ? 'No contacts linked to Telegram yet — send via SMS or WhatsApp'
-                          : 'Manual send required — open Messages or WhatsApp below'}
+                          ? 'Your SOS alert is being processed. You can also notify your trusted contacts using WhatsApp or SMS.'
+                          : 'Your SOS alert is being processed. You can also notify your trusted contacts using WhatsApp or SMS.'}
                   </p>
                   <button
                     type="button"
@@ -557,8 +570,10 @@ export function SOSView({
                     {copiedSms ? 'Copied' : 'Copy text'}
                   </button>
                 </div>
-                {anyFailed && firstFailure && (
-                  <p className="mb-2.5 text-xs leading-relaxed text-signal">{firstFailure}</p>
+                {anyActiveChannel && anyFailed && (
+                  <p className="mb-2.5 text-xs leading-relaxed text-ink/80">
+                    Active channels ({activeChannelsSummary}) continued without interruption.
+                  </p>
                 )}
                 <pre className="whitespace-pre-wrap break-words rounded-xl border border-line bg-surface p-3 font-sans text-xs leading-relaxed text-ink">
                   {smsBody}
@@ -585,14 +600,14 @@ export function SOSView({
                 </div>
                 {anyNeedsManual && !serverTelegramReady && !serverSmsReady && (
                   <p className="mt-2 text-[11px] leading-snug text-muted">
-                    Messages and WhatsApp open pre-filled for free via your phone plan. Set TELEGRAM_BOT_TOKEN and link contact Chat IDs for automatic internet alerts.
+                    Messages and WhatsApp open pre-filled via your phone plan alongside instant NariShield alerts.
                   </p>
                 )}
               </div>
 
               <div className="rounded-2xl border border-line bg-canvas p-4 text-left">
                 <p className="mb-2.5 text-xs font-semibold text-ink">
-                  Delivery log ({createdEvent.notificationAttempts.length})
+                  Channel delivery status ({createdEvent.notificationAttempts.length})
                 </p>
                 {createdEvent.notificationAttempts.length === 0 ? (
                   <p className="text-xs text-muted">
@@ -601,26 +616,47 @@ export function SOSView({
                 ) : (
                   <ul className="divide-y divide-line text-xs">
                     {createdEvent.notificationAttempts.map((a, idx) => {
-                      const statusLabel =
-                        a.provider === 'inapp'
-                          ? 'Delivered directly to their NariShield inbox'
-                          : a.provider === 'email'
-                            ? a.status === 'sent'
-                              ? `Sent via Email${a.contactEmail ? ` (${a.contactEmail})` : ''}`
-                              : a.errorDetail || 'Email delivery failed'
-                            : a.provider === 'telegram'
-                              ? a.status === 'sent'
-                                ? 'Delivered via Telegram Bot (with GPS pin)'
-                                : a.errorDetail || 'Telegram delivery failed'
-                              : a.provider === 'twilio'
-                                ? a.status === 'sent'
-                                  ? 'Accepted by Twilio SMS'
-                                  : a.errorDetail || 'Twilio SMS delivery failed'
-                                : a.errorDetail || 'Manual send required — tap SMS or WA';
+                      const deviceSuffix = a.deviceLabel ? ` · ${a.deviceLabel}` : '';
+                      let statusLabel = '';
+                      if (a.provider === 'inapp') {
+                        statusLabel =
+                          a.status === 'opened'
+                            ? 'In-App: Opened by contact'
+                            : a.status === 'delivered'
+                              ? 'In-App: Delivered to device'
+                              : 'In-App: Sent to NariShield inbox';
+                      } else if (a.provider === 'fcm') {
+                        statusLabel =
+                          a.status === 'opened'
+                            ? `Push${deviceSuffix}: Opened`
+                            : a.status === 'delivered'
+                              ? `Push${deviceSuffix}: Delivered to device`
+                              : a.status === 'accepted'
+                                ? `Push${deviceSuffix}: Accepted by push service`
+                                : `Push${deviceSuffix}: ${safeFailureText(a.errorDetail)}`;
+                      } else if (a.provider === 'email') {
+                        statusLabel =
+                          a.status === 'sent' || a.status === 'delivered'
+                            ? `Email: Sent${a.contactEmail ? ` (${a.contactEmail})` : ''}`
+                            : `Email: ${safeFailureText(a.errorDetail)}`;
+                      } else if (a.provider === 'telegram') {
+                        statusLabel =
+                          a.status === 'sent' || a.status === 'delivered'
+                            ? 'Telegram: Sent (with GPS pin)'
+                            : `Telegram: ${safeFailureText(a.errorDetail)}`;
+                      } else if (a.provider === 'twilio') {
+                        statusLabel =
+                          a.status === 'sent'
+                            ? 'SMS: Accepted by carrier'
+                            : `SMS: ${safeFailureText(a.errorDetail)}`;
+                      } else {
+                        statusLabel = safeFailureText(a.errorDetail) || 'Manual SMS / WhatsApp ready';
+                      }
+
                       const statusColor =
                         a.status === 'failed'
                           ? 'text-signal'
-                          : a.provider === 'mock'
+                          : a.provider === 'mock' || a.status === 'accepted'
                             ? 'text-caution'
                             : 'text-safe';
 

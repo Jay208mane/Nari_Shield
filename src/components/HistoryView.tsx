@@ -227,18 +227,18 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
                       <span className="inline-flex items-center gap-1.5">
                         <Bell className="h-3.5 w-3.5 shrink-0" />
                         {(() => {
-                          const realSent = event.notificationAttempts.filter(
+                          const realActive = event.notificationAttempts.filter(
                             (a) =>
-                              (a.provider === 'inapp' ||
-                                a.provider === 'email' ||
-                                a.provider === 'telegram' ||
-                                a.provider === 'twilio') &&
-                              a.status === 'sent'
+                              a.provider !== 'mock' &&
+                              (a.status === 'sent' ||
+                                a.status === 'accepted' ||
+                                a.status === 'delivered' ||
+                                a.status === 'opened')
                           ).length;
                           const failed = event.notificationAttempts.filter((a) => a.status === 'failed').length;
-                          if (realSent > 0 && failed > 0) return `${realSent} delivered · ${failed} failed`;
-                          if (realSent > 0) return `${realSent} auto-alert${realSent === 1 ? '' : 's'} delivered`;
-                          if (failed > 0) return `${failed} delivery failure${failed === 1 ? '' : 's'}`;
+                          if (realActive > 0 && failed > 0) return `${realActive} active · ${failed} unavailable`;
+                          if (realActive > 0) return `${realActive} channel${realActive === 1 ? '' : 's'} dispatched`;
+                          if (failed > 0) return 'Manual SMS / WhatsApp recommended';
                           return `${event.notificationAttempts.length} contact${event.notificationAttempts.length === 1 ? '' : 's'} (manual SMS/WA)`;
                         })()}
                       </span>
@@ -294,23 +294,34 @@ export function HistoryView({ userName, contacts, events, loading, error, onRefr
                       const channel =
                         a.provider === 'inapp'
                           ? 'In-App'
-                          : a.provider === 'email'
-                            ? 'Email'
-                            : a.provider === 'telegram'
-                              ? 'Telegram'
-                              : a.provider === 'twilio'
-                                ? 'Twilio'
-                                : 'Manual';
-                      const label =
+                          : a.provider === 'fcm'
+                            ? a.deviceLabel
+                              ? `Push (${a.deviceLabel})`
+                              : 'Push'
+                            : a.provider === 'email'
+                              ? 'Email'
+                              : a.provider === 'telegram'
+                                ? 'Telegram'
+                                : a.provider === 'twilio'
+                                  ? 'SMS'
+                                  : 'Manual';
+                      const statusWord =
                         a.status === 'failed'
-                          ? `${a.contactName} (${channel} failed)`
+                          ? 'unavailable'
                           : a.provider === 'mock'
-                            ? `${a.contactName} (manual SMS/WA)`
-                            : `${a.contactName} (${channel} sent)`;
+                            ? 'manual SMS/WA'
+                            : a.status === 'opened'
+                              ? 'opened'
+                              : a.status === 'delivered'
+                                ? 'delivered'
+                                : a.status === 'accepted'
+                                  ? 'accepted'
+                                  : 'sent';
+                      const label = `${a.contactName} (${channel} ${statusWord})`;
                       const tone =
                         a.status === 'failed'
                           ? 'text-signal'
-                          : a.provider === 'mock'
+                          : a.provider === 'mock' || a.status === 'accepted'
                             ? 'text-caution'
                             : 'text-safe';
                       return (

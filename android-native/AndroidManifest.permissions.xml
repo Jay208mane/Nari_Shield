@@ -1,0 +1,40 @@
+<!--
+  NariShield Native Android Manifest Additions (for Capacitor Android build: android/app/src/main/AndroidManifest.xml)
+  Do NOT bypass Do Not Disturb or silent mode without explicit OS/user grant.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+  <!-- Required on Android 13+ (API 33+) to show emergency SOS notifications -->
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+  <!-- Allows FCM transport & vibration on urgent alert channels -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.VIBRATE" />
+
+  <!-- Keeps CPU awake briefly while FCM receiver processes urgent SOS payload -->
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+  <!-- Re-registers pending notification channels after device reboot -->
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+  <!--
+    OPTIONAL (Play Policy Restricted — only add if submitting an approved emergency calling/alarm app
+    and declaring Android 14+ USE_FULL_SCREEN_INTENT justification in Google Play Console):
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+  -->
+
+  <application>
+    <!-- Default high-importance FCM fallback channel -->
+    <meta-data
+      android:name="com.google.firebase.messaging.default_notification_channel_id"
+      android:value="narishield_sos_urgent" />
+
+    <meta-data
+      android:name="com.google.firebase.messaging.default_notification_icon"
+      android:resource="@mipmap/ic_launcher" />
+
+    <meta-data
+      android:name="com.google.firebase.messaging.default_notification_color"
+      android:resource="@color/colorAccent" />
+  </application>
+</manifest>

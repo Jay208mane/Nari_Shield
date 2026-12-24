@@ -31,6 +31,9 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
+      strategies: 'injectManifest',
+      srcDir: 'src',
+      filename: 'sw.ts',
       registerType: 'autoUpdate',
       includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg'],
       manifest: {
@@ -38,7 +41,7 @@ export default defineConfig({
         name: 'NariShield',
         short_name: 'NariShield',
         description:
-          "Women's personal safety and emergency response platform with one-tap SOS alerts, trusted contacts, Telegram notifications, live GPS sharing, and nearby police assistance.",
+          "Women's personal safety and emergency response platform with one-tap SOS alerts, background emergency push notifications, trusted contacts, live GPS sharing, and nearby police assistance.",
         theme_color: '#8B1A4A',
         background_color: '#FAF8F6',
         display: 'standalone',
@@ -76,47 +79,11 @@ export default defineConfig({
           },
         ],
       },
-      workbox: {
+      injectManifest: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,woff,woff2}'],
-        // Never intercept or cache authenticated backend API routes
-        navigateFallbackDenylist: [/^\/api\//],
-        runtimeCaching: [
-          {
-            urlPattern: /^\/api\/.*/i,
-            handler: 'NetworkOnly',
-          },
-          {
-            urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'google-fonts-cache',
-              expiration: {
-                maxEntries: 10,
-                maxAgeSeconds: 60 * 60 * 24 * 365,
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-          {
-            urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'gstatic-fonts-cache',
-              expiration: {
-                maxEntries: 10,
-                maxAgeSeconds: 60 * 60 * 24 * 365,
-              },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-        ],
       },
       devOptions: {
-        enabled: false,
+        enabled: true,
         type: 'module',
       },
     }),

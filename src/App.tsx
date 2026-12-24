@@ -15,8 +15,21 @@ import {
   X,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { ApiError, apiRequest, getAuthToken } from './lib/api';
+import { ApiError, apiRequest } from './lib/api';
 import { getCurrentCoords } from './lib/geo';
+import {
+  playLocationShareTone,
+  startIncomingSosAlarm,
+  stopIncomingSosAlarm,
+  subscribeAlarmState,
+  unlockAlertAudio,
+} from './lib/alertSound';
+import { showMobileNotification } from './lib/notifications';
+import {
+  registerDeviceForPushNotifications,
+  subscribeForegroundFcmMessages,
+  type PushRegistrationStatus,
+} from './lib/fcm';
 import { useMotionTrigger, requestMotionPermission, type MotionTriggerKind } from './hooks/useMotionTrigger';
 import { BrandMark } from './components/ui/BrandMark';
 import { ConfirmDialog } from './components/ui/Modal';
@@ -93,7 +106,11 @@ function ToastStack({
 }
 
 function NariShieldShell() {
-  const { user, logout } = useAuth();
+  const { user, restoring, logout } = useAuth();
+  const activeUserRef = useRef(user);
+  activeUserRef.current = user;
+  const [sosAlarmRinging, setSosAlarmRinging] = useState(false);
+
   const [resetToken, setResetToken] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     return new URLSearchParams(window.location.search).get('resetToken')?.trim() ?? '';
@@ -104,7 +121,10 @@ function NariShieldShell() {
   });
   const [activeView, setActiveView] = useState<ViewId>(() => {
     if (typeof window === 'undefined') return 'home';
-    return new URLSearchParams(window.location.search).get('action') === 'sos' ? 'sos' : 'home';
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('action') === 'sos') return 'sos';
+    if (params.get('view') === 'alerts') return 'alerts';
+    return 'home';
   });
   const [logoutConfirm, setLogoutConfirm] = useState(false);
 
@@ -119,6 +139,7 @@ function NariShieldShell() {
   const [incomingAlerts, setIncomingAlerts] = useState<InAppAlert[]>([]);
   const [incomingLoading, setIncomingLoading] = useState(false);
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
+  const deliveredAckedIdsRef = useRef<Set<string>>(new Set());
   const initialIncomingLoadedRef = useRef(false);
 
   const [coords, setCoords] = useState<GeoCoords | null>(null);
@@ -128,6 +149,9 @@ function NariShieldShell() {
   const [emailConfigured, setEmailConfigured] = useState(false);
   const [smsConfigured, setSmsConfigured] = useState(false);
   const [telegramConfigured, setTelegramConfigured] = useState(false);
+  const [fcmVapidConfigured, setFcmVapidConfigured] = useState(false);
+  const [fcmPermissionIssue, setFcmPermissionIssue] = useState(false);
+  const [pushStatus, setPushStatus] = useState<PushRegistrationStatus | 'idle'>('idle');
   const [motionArmed, setMotionArmed] = useState(true);
   const [autoTrigger, setAutoTrigger] = useState<MotionTriggerKind | null>(null);
 
@@ -230,61 +254,132 @@ function NariShieldShell() {
     }
   }, []);
 
+  useEffect(() => {
+    const cleanupAudio = unlockAlertAudio();
+    const unsubAlarm = subscribeAlarmState(setSosAlarmRinging);
+    return () => {
+      cleanupAudio();
+      unsubAlarm();
+      stopIncomingSosAlarm();
+    };
+  }, []);
+
+  const ackAlertDelivered = useCallback((alertId: string) => {
+    if (!alertId || deliveredAckedIdsRef.current.has(alertId)) return;
+    deliveredAckedIdsRef.current.add(alertId);
+    void apiRequest(`/api/alerts/incoming/${encodeURIComponent(alertId)}/delivered`, {
+      method: 'POST',
+    }).catch(() => {
+      deliveredAckedIdsRef.current.delete(alertId);
+    });
+  }, []);
+
+  const ackAlertOpened = useCallback((alertId: string) => {
+    if (!alertId) return;
+    void apiRequest(`/api/alerts/incoming/${encodeURIComponent(alertId)}/opened`, {
+      method: 'POST',
+    })
+      .then(() => {
+        setIncomingAlerts((prev) =>
+          prev.map((a) => (a.id === alertId ? { ...a, openedAt: a.openedAt || new Date().toISOString() } : a))
+        );
+      })
+      .catch(() => {});
+  }, []);
+
   const loadIncomingAlerts = useCallback(
     async (silent = false) => {
-      if (!getAuthToken()) return;
+      if (!activeUserRef.current) return;
       if (!silent) setIncomingLoading(true);
       try {
         const res = await apiRequest<{ success: boolean; alerts: InAppAlert[] }>('/api/alerts/incoming');
-        if (!getAuthToken()) return;
+        if (!activeUserRef.current) return;
         const next = res.alerts ?? [];
         setIncomingAlerts(next);
 
-        if (initialIncomingLoadedRef.current) {
-          for (const a of next) {
-            if (!a.read && !seenIncomingIdsRef.current.has(a.id)) {
-              const title =
-                a.kind === 'sos'
-                  ? `URGENT SOS from ${a.senderName}!`
-                  : `Live location shared by ${a.senderName}`;
-              notify(a.kind === 'sos' ? 'error' : 'info', title);
-              if (
-                typeof window !== 'undefined' &&
-                'Notification' in window &&
-                Notification.permission === 'granted'
-              ) {
-                try {
-                  new Notification(title, {
-                    body: a.note || `Tap NariShield Alerts to view ${a.senderName}'s location.`,
-                  });
-                } catch {
-                  // Ignore notification display restrictions
-                }
-              }
-            }
+        for (const a of next) {
+          if (!a.deliveredAt && !deliveredAckedIdsRef.current.has(a.id)) {
+            ackAlertDelivered(a.id);
           }
         }
+
+        const currentUser = activeUserRef.current;
+        const alertsEnabled = currentUser.pushAlertsEnabled !== false;
+        const preferredTone = currentUser.pushTone ?? 'siren';
+        const preferredVibrate = currentUser.pushVibrate !== false;
+        const lockDetails = currentUser.pushLockScreenDetails !== false;
+
+        if (initialIncomingLoadedRef.current && alertsEnabled) {
+          let triggeredSos = false;
+          let triggeredLocation = false;
+          for (const a of next) {
+            if (!a.read && !seenIncomingIdsRef.current.has(a.id)) {
+              const isSos = a.kind === 'sos';
+              if (isSos) triggeredSos = true;
+              else triggeredLocation = true;
+
+              const title = isSos
+                ? `URGENT SOS from ${a.senderName}!`
+                : `Live location shared by ${a.senderName}`;
+              notify(isSos ? 'error' : 'info', title);
+              void showMobileNotification({
+                title: lockDetails ? title : isSos ? 'NariShield Urgent Alert' : 'NariShield Update',
+                body: lockDetails
+                  ? a.note || `Tap NariShield Alerts to view ${a.senderName}'s location.`
+                  : 'Open NariShield securely to inspect this alert.',
+                tag: `narishield-${a.kind}-${a.id}`,
+                urgent: isSos,
+                vibrate: preferredVibrate,
+                url: `/?view=alerts&alertId=${encodeURIComponent(a.id)}`,
+              });
+            }
+          }
+          if (triggeredSos) {
+            startIncomingSosAlarm(preferredTone, preferredVibrate);
+          } else if (triggeredLocation) {
+            playLocationShareTone();
+          }
+        }
+
+        const anyUnreadActiveSos = alertsEnabled && next.some((a) => a.kind === 'sos' && a.status === 'active' && !a.read);
+        if (!anyUnreadActiveSos) {
+          stopIncomingSosAlarm();
+        }
+
         seenIncomingIdsRef.current = new Set(next.map((a) => a.id));
         initialIncomingLoadedRef.current = true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
-          logout();
+          stopIncomingSosAlarm();
+          await logout();
           notify('error', 'Your session expired. Please sign in again.');
         }
       } finally {
         if (!silent) setIncomingLoading(false);
       }
     },
-    [notify, logout]
+    [notify, logout, ackAlertDelivered]
   );
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const openedAlertId = params.get('alertId')?.trim();
+    if (openedAlertId && user) {
+      ackAlertOpened(openedAlertId);
+    }
+  }, [user, ackAlertOpened]);
+
+  useEffect(() => {
     if (!user) {
+      stopIncomingSosAlarm();
       setContacts([]);
       setEvents([]);
       setIncomingAlerts([]);
       seenIncomingIdsRef.current = new Set();
+      deliveredAckedIdsRef.current = new Set();
       initialIncomingLoadedRef.current = false;
+      setPushStatus('idle');
       setAutoTrigger(null);
       setActiveView('home');
       return;
@@ -293,22 +388,92 @@ function NariShieldShell() {
     void loadEvents();
     void loadIncomingAlerts(false);
     void refreshLocation();
-    void apiRequest<{ emailConfigured?: boolean; smsConfigured?: boolean; telegramConfigured?: boolean }>('/api/health')
+    void apiRequest<{
+      emailConfigured?: boolean;
+      smsConfigured?: boolean;
+      telegramConfigured?: boolean;
+      fcmVapidConfigured?: boolean;
+      fcmPermissionIssue?: boolean;
+    }>('/api/health')
       .then((h) => {
         setEmailConfigured(Boolean(h.emailConfigured));
         setSmsConfigured(Boolean(h.smsConfigured));
         setTelegramConfigured(Boolean(h.telegramConfigured));
+        setFcmVapidConfigured(Boolean(h.fcmVapidConfigured));
+        setFcmPermissionIssue(Boolean(h.fcmPermissionIssue));
       })
       .catch(() => {});
+
+    let cancelled = false;
+    let unsubForeground: (() => void) | null = null;
+
+    void registerDeviceForPushNotifications({
+      interactive: false,
+      onAlertOpened: (alertId) => {
+        setActiveView('alerts');
+        ackAlertOpened(alertId);
+      },
+      onForegroundPush: (payload) => {
+        const alertId = typeof payload?.alertId === 'string' ? payload.alertId : '';
+        if (alertId) ackAlertDelivered(alertId);
+        void loadIncomingAlerts(true);
+      },
+    }).then((res) => {
+      if (!cancelled) setPushStatus(res.status);
+    });
+
+    void subscribeForegroundFcmMessages((data) => {
+      if (data.alertId) ackAlertDelivered(data.alertId);
+      void loadIncomingAlerts(true);
+    }).then((unsub) => {
+      if (cancelled) {
+        if (unsub) unsub();
+      } else {
+        unsubForeground = unsub;
+      }
+    });
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const payload = event.data as { type?: string; alertId?: string } | null;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'NARISHIELD_PUSH_RECEIVED') {
+        if (payload.alertId) ackAlertDelivered(payload.alertId);
+        void loadIncomingAlerts(true);
+      } else if (payload.type === 'NARISHIELD_OPEN_ALERT') {
+        setActiveView('alerts');
+        if (payload.alertId) ackAlertOpened(payload.alertId);
+        void loadIncomingAlerts(true);
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
 
     const timer = window.setInterval(() => {
       void loadIncomingAlerts(true);
     }, 6000);
-    return () => window.clearInterval(timer);
-  }, [user, loadContacts, loadEvents, loadIncomingAlerts, refreshLocation]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      if (unsubForeground) unsubForeground();
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
+  }, [user, loadContacts, loadEvents, loadIncomingAlerts, refreshLocation, ackAlertDelivered, ackAlertOpened]);
 
   const unreadIncomingCount = incomingAlerts.filter((a) => !a.read).length;
   const activeIncomingSosCount = incomingAlerts.filter((a) => a.kind === 'sos' && a.status === 'active').length;
+
+  if (restoring) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-canvas text-ink">
+        <BrandMark className="h-10 w-10 animate-pulse" />
+        <p className="font-display text-base font-semibold">Restoring NariShield session...</p>
+      </div>
+    );
+  }
 
   if (!user) {
     return (
@@ -452,6 +617,46 @@ function NariShieldShell() {
 
       {/* Main Content Canvas */}
       <main className="mx-auto w-full min-w-0 max-w-6xl flex-1 px-4 pb-24 pt-5 sm:px-6 sm:pt-6 lg:px-10 lg:pb-12 lg:pt-10">
+        {sosAlarmRinging && (
+          <div
+            role="alert"
+            className="mb-5 flex flex-col gap-3 rounded-2xl border border-signal bg-signal p-4 text-white shadow-lg sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="flex items-center gap-3">
+              <ShieldAlert className="h-6 w-6 shrink-0 animate-bounce" />
+              <div>
+                <p className="font-display text-sm font-bold">
+                  INCOMING EMERGENCY SOS ALARM
+                </p>
+                <p className="text-xs text-white/90">
+                  A trusted contact triggered an SOS alert. Open Alerts to see their live GPS location.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveView('alerts')}
+                className="min-h-[38px] rounded-xl bg-white px-4 text-xs font-bold text-signal hover:bg-white/90"
+              >
+                Open Alerts
+              </button>
+              <a
+                href="tel:112"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/40 px-3.5 text-xs font-semibold text-white hover:bg-white/10"
+              >
+                Call 112
+              </a>
+              <button
+                type="button"
+                onClick={() => stopIncomingSosAlarm()}
+                className="min-h-[38px] rounded-xl border border-white/40 px-3.5 text-xs font-semibold text-white hover:bg-white/10"
+              >
+                Stop Siren
+              </button>
+            </div>
+          </div>
+        )}
         {activeView === 'home' && (
           <HomeView
             user={user}
@@ -487,10 +692,18 @@ function NariShieldShell() {
         )}
         {activeView === 'alerts' && (
           <AlertsView
+            user={user}
             alerts={incomingAlerts}
             loading={incomingLoading}
+            sosAlarmRinging={sosAlarmRinging}
+            pushStatus={pushStatus}
+            fcmVapidConfigured={fcmVapidConfigured}
+            fcmPermissionIssue={fcmPermissionIssue}
+            onPushStatusChange={setPushStatus}
+            onStopAlarm={() => stopIncomingSosAlarm()}
             onRefresh={() => void loadIncomingAlerts(false)}
             onAlertsChanged={setIncomingAlerts}
+            onOpenSettings={() => setActiveView('profile')}
             onNotify={notify}
           />
         )}
@@ -537,7 +750,15 @@ function NariShieldShell() {
             onNotify={notify}
           />
         )}
-        {activeView === 'profile' && <ProfileView onNotify={notify} />}
+        {activeView === 'profile' && (
+          <ProfileView
+            pushStatus={pushStatus}
+            fcmVapidConfigured={fcmVapidConfigured}
+            fcmPermissionIssue={fcmPermissionIssue}
+            onPushStatusChange={setPushStatus}
+            onNotify={notify}
+          />
+        )}
       </main>
 
       {/* Mobile Fixed Bottom Thumb-Zone Tab Bar (64px) */}

@@ -1,16 +1,34 @@
-import { useState, type FormEvent } from 'react';
-import { LogOut, Volume2, VolumeX, Smartphone } from 'lucide-react';
+import { useState, useEffect, useCallback, type FormEvent } from 'react';
+import { BellRing, Eye, EyeOff, LogOut, Smartphone, Trash2, Vibrate, Volume2, VolumeX } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { apiRequest } from '../lib/api';
+import { playIncomingSosBurst } from '../lib/alertSound';
 import { getInitials } from '../lib/geo';
+import { showMobileNotification } from '../lib/notifications';
+import {
+  getStoredFcmToken,
+  registerDeviceForPushNotifications,
+  type PushRegistrationStatus,
+} from '../lib/fcm';
 import { ConfirmDialog } from './ui/Modal';
 import { PWAInstallButton } from './ui/PWAInstallButton';
-import type { MotionSensitivity } from '../types';
+import type { MotionSensitivity, PushDeviceInfo, PushTone } from '../types';
 
 interface ProfileViewProps {
+  pushStatus?: PushRegistrationStatus | 'idle';
+  fcmVapidConfigured?: boolean;
+  fcmPermissionIssue?: boolean;
+  onPushStatusChange?: (status: PushRegistrationStatus) => void;
   onNotify: (tone: 'success' | 'error' | 'info', text: string) => void;
 }
 
-export function ProfileView({ onNotify }: ProfileViewProps) {
+export function ProfileView({
+  pushStatus = 'idle',
+  fcmVapidConfigured = false,
+  fcmPermissionIssue = false,
+  onPushStatusChange,
+  onNotify,
+}: ProfileViewProps) {
   const { user, updateProfile, changePassword, logout } = useAuth();
   const [logoutOpen, setLogoutOpen] = useState(false);
 
@@ -23,8 +41,17 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
   const [motionSensitivity, setMotionSensitivity] = useState<MotionSensitivity>(
     user?.motionSensitivity ?? 'balanced'
   );
+  const [pushAlertsEnabled, setPushAlertsEnabled] = useState(user?.pushAlertsEnabled ?? true);
+  const [pushTone, setPushTone] = useState<PushTone>(user?.pushTone ?? 'siren');
+  const [pushVibrate, setPushVibrate] = useState(user?.pushVibrate ?? true);
+  const [pushLockScreenDetails, setPushLockScreenDetails] = useState(user?.pushLockScreenDetails ?? true);
   const [profileBusy, setProfileBusy] = useState(false);
   const [profileErr, setProfileErr] = useState('');
+
+  const [devices, setDevices] = useState<PushDeviceInfo[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [enablingPush, setEnablingPush] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -32,9 +59,28 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
   const [pwBusy, setPwBusy] = useState(false);
   const [pwErr, setPwErr] = useState('');
 
+  const loadDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    try {
+      const res = await apiRequest<{ success: boolean; devices: PushDeviceInfo[] }>('/api/notifications/devices');
+      setDevices(res.devices ?? []);
+    } catch {
+      // Ignore quietly
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      void loadDevices();
+    }
+  }, [user, loadDevices]);
+
   if (!user) return null;
 
   const hasPassword = user?.hasPassword !== false;
+  const currentStoredToken = getStoredFcmToken();
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -59,12 +105,78 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
         shakeDetect,
         dropDetect,
         motionSensitivity,
+        pushAlertsEnabled,
+        pushTone,
+        pushVibrate,
+        pushLockScreenDetails,
       });
       onNotify('success', 'Profile and safety preferences saved.');
     } catch (err) {
       setProfileErr(err instanceof Error ? err.message : 'Failed to save changes.');
     } finally {
       setProfileBusy(false);
+    }
+  };
+
+  const handleRegisterCurrentDevice = async () => {
+    setEnablingPush(true);
+    try {
+      const res = await registerDeviceForPushNotifications({ interactive: true });
+      onPushStatusChange?.(res.status);
+      if (res.status === 'registered') {
+        onNotify('success', 'This device is now registered for background SOS push alerts.');
+        await loadDevices();
+      } else if (res.status === 'missing_vapid') {
+        onNotify('info', 'Permission granted, but FIREBASE_VAPID_KEY must be added on the server for closed-app web push.');
+      } else if (res.status === 'permission_denied') {
+        onNotify('error', 'Notifications are blocked in your browser or OS settings.');
+      } else {
+        onNotify('info', 'Could not register background push on this browser.');
+      }
+    } finally {
+      setEnablingPush(false);
+    }
+  };
+
+  const handleRemoveDevice = async (deviceId: string) => {
+    try {
+      await apiRequest('/api/notifications/fcm-token', {
+        method: 'DELETE',
+        body: JSON.stringify({ deviceId }),
+      });
+      setDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      onNotify('info', 'Removed push registration for that device.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Could not remove device.');
+    }
+  };
+
+  const handleTestPush = async () => {
+    setTestingPush(true);
+    playIncomingSosBurst(pushTone, pushVibrate);
+    await showMobileNotification({
+      title: pushLockScreenDetails ? 'Test Emergency Alert — NariShield' : 'NariShield Urgent Alert (Test)',
+      body: pushLockScreenDetails
+        ? 'High-priority emergency alert channel, sound, and vibration verified.'
+        : 'Open NariShield securely to inspect alert details.',
+      tag: `narishield-test-${Date.now()}`,
+      urgent: true,
+      vibrate: pushVibrate,
+      url: '/?view=alerts',
+    });
+
+    try {
+      const res = await apiRequest<{
+        success: boolean;
+        acceptedCount: number;
+        message: string;
+      }>('/api/notifications/test', { method: 'POST' });
+      onNotify(res.acceptedCount > 0 ? 'success' : 'info', res.message);
+      await loadDevices();
+    } catch (err) {
+      onNotify('info', err instanceof Error ? err.message : 'Played local emergency notification preview.');
+    } finally {
+      setTestingPush(false);
     }
   };
 
@@ -267,6 +379,90 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
             </div>
           </div>
 
+          <div className="space-y-3 border-t border-line pt-4">
+            <p className="text-xs font-semibold text-ink">Incoming SOS push behavior (when you receive alerts)</p>
+
+            <button
+              type="button"
+              onClick={() => setPushAlertsEnabled((v) => !v)}
+              className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border border-line bg-canvas px-4 py-2.5 text-left transition-colors hover:bg-subtle"
+            >
+              <div className="flex items-center gap-3">
+                <BellRing className={`h-4 w-4 ${pushAlertsEnabled ? 'text-signal' : 'text-muted'}`} />
+                <div>
+                  <p className="text-sm font-semibold text-ink">Receive background SOS pushes</p>
+                  <p className="text-xs text-muted">Allow incoming alerts from contacts who trust you</p>
+                </div>
+              </div>
+              <span className={`text-xs font-semibold ${pushAlertsEnabled ? 'text-plum' : 'text-muted'}`}>
+                {pushAlertsEnabled ? 'On' : 'Paused'}
+              </span>
+            </button>
+
+            <div>
+              <span className="mb-1.5 block text-xs font-semibold text-ink">Emergency alert sound style</span>
+              <div className="grid grid-cols-3 gap-2 rounded-xl bg-subtle p-1">
+                {([
+                  { id: 'siren', label: 'Siren' },
+                  { id: 'urgent_chime', label: 'Urgent Chime' },
+                  { id: 'gentle', label: 'Gentle' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setPushTone(opt.id);
+                      playIncomingSosBurst(opt.id, pushVibrate);
+                    }}
+                    className={`min-h-[36px] rounded-lg px-2 text-xs font-semibold transition-colors ${
+                      pushTone === opt.id ? 'bg-surface text-ink shadow-xs' : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setPushVibrate((v) => !v)}
+              className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border border-line bg-canvas px-4 py-2.5 text-left transition-colors hover:bg-subtle"
+            >
+              <div className="flex items-center gap-3">
+                <Vibrate className={`h-4 w-4 ${pushVibrate ? 'text-plum' : 'text-muted'}`} />
+                <div>
+                  <p className="text-sm font-semibold text-ink">Emergency vibration pattern</p>
+                  <p className="text-xs text-muted">Vibrate strongly on high-priority SOS notifications</p>
+                </div>
+              </div>
+              <span className={`text-xs font-semibold ${pushVibrate ? 'text-plum' : 'text-muted'}`}>
+                {pushVibrate ? 'On' : 'Off'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPushLockScreenDetails((v) => !v)}
+              className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border border-line bg-canvas px-4 py-2.5 text-left transition-colors hover:bg-subtle"
+            >
+              <div className="flex items-center gap-3">
+                {pushLockScreenDetails ? (
+                  <Eye className="h-4 w-4 text-plum" />
+                ) : (
+                  <EyeOff className="h-4 w-4 text-muted" />
+                )}
+                <div>
+                  <p className="text-sm font-semibold text-ink">Show sender &amp; location on lock screen</p>
+                  <p className="text-xs text-muted">Turn off to hide private details until unlocked</p>
+                </div>
+              </div>
+              <span className={`text-xs font-semibold ${pushLockScreenDetails ? 'text-plum' : 'text-muted'}`}>
+                {pushLockScreenDetails ? 'Visible' : 'Hidden'}
+              </span>
+            </button>
+          </div>
+
           {profileErr && <p className="text-xs font-medium text-signal">{profileErr}</p>}
 
           <button
@@ -355,6 +551,88 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
             {pwBusy ? 'Saving...' : hasPassword ? 'Update Password' : 'Save Backup Password'}
           </button>
         </form>
+      </div>
+
+      {/* Registered Push Devices & Diagnostics */}
+      <div className="rounded-2xl border border-line bg-surface p-6 space-y-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="font-display text-base font-bold text-ink">
+              Registered Push Devices ({devices.length})
+            </h2>
+            <p className="text-xs text-muted">
+              Each signed-in browser or Android phone registers its own encrypted FCM token so alerts arrive even when NariShield is closed.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {pushStatus !== 'registered' && (
+              <button
+                type="button"
+                disabled={enablingPush}
+                onClick={() => void handleRegisterCurrentDevice()}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-plum px-4 text-xs font-semibold text-white hover:bg-plum-hover disabled:opacity-60 whitespace-nowrap"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                {enablingPush ? 'Enabling...' : 'Enable Push on This Device'}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={testingPush}
+              onClick={() => void handleTestPush()}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-line bg-canvas px-4 text-xs font-semibold text-ink hover:bg-subtle disabled:opacity-60 whitespace-nowrap"
+            >
+              <Volume2 className="h-3.5 w-3.5 text-signal" />
+              {testingPush ? 'Testing...' : 'Test Emergency Notification'}
+            </button>
+          </div>
+        </div>
+
+        {(!fcmVapidConfigured || fcmPermissionIssue) && (
+          <div className="rounded-xl border border-caution/30 bg-caution-soft px-4 py-3 text-xs leading-relaxed text-ink">
+            {!fcmVapidConfigured
+              ? 'Server Web Push certificate key (FIREBASE_VAPID_KEY) is not configured yet. Native Android tokens or browser permission previews still work.'
+              : 'Server cloud messaging IAM permission needs to be enabled in Firebase Console / Google Cloud IAM for background FCM delivery.'}
+          </div>
+        )}
+
+        {devicesLoading ? (
+          <p className="text-xs text-muted">Loading registered devices...</p>
+        ) : devices.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-line px-4 py-4 text-xs text-muted">
+            No active push devices registered yet for this account. Click &ldquo;Enable Push on This Device&rdquo; above to subscribe this phone or browser.
+          </p>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2">
+            {devices.map((dev) => {
+              const isCurrent = Boolean(currentStoredToken && dev.tokenPreview === `...${currentStoredToken.slice(-8)}`);
+              return (
+                <div
+                  key={dev.id}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-line bg-canvas px-4 py-3"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-ink">
+                      {dev.deviceLabel} {isCurrent ? '· This device' : ''}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[11px] text-muted">
+                      {dev.platform.toUpperCase()} · {dev.tokenPreview} · Last seen{' '}
+                      {new Date(dev.lastSeenAt).toLocaleDateString()}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveDevice(dev.id)}
+                    aria-label={`Remove ${dev.deviceLabel}`}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-signal-soft hover:text-signal"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <ConfirmDialog

@@ -1,11 +1,13 @@
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react';
-import { apiRequest, setAuthToken } from '../lib/api';
+import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from 'react';
+import { ApiError, apiRequest, getAuthToken, getCachedUser, setAuthToken, setCachedUser } from '../lib/api';
 import {
   signInWithGoogleForIdToken,
+  getActiveFirebaseGoogleIdToken,
   signOutFromFirebase,
   getGoogleAuthErrorMessage,
 } from '../lib/firebase';
-import type { MotionSensitivity, User } from '../types';
+import { unregisterCurrentDevicePushToken } from '../lib/fcm';
+import type { MotionSensitivity, PushTone, User } from '../types';
 
 interface ProfileUpdatePayload {
   name?: string;
@@ -15,6 +17,10 @@ interface ProfileUpdatePayload {
   shakeDetect?: boolean;
   dropDetect?: boolean;
   motionSensitivity?: MotionSensitivity;
+  pushAlertsEnabled?: boolean;
+  pushTone?: PushTone;
+  pushVibrate?: boolean;
+  pushLockScreenDetails?: boolean;
 }
 
 interface ForgotPasswordResult {
@@ -24,6 +30,7 @@ interface ForgotPasswordResult {
 
 interface AuthContextValue {
   user: User | null;
+  restoring: boolean;
   login: (email: string, password: string) => Promise<void>;
   loginWithGoogle: () => Promise<{ isNewUser: boolean }>;
   register: (name: string, email: string, phone: string, password: string) => Promise<void>;
@@ -38,7 +45,76 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<User | null>(() => {
+    const token = getAuthToken();
+    const cached = getCachedUser<User>();
+    return token && cached ? cached : null;
+  });
+  const [restoring, setRestoring] = useState<boolean>(() => {
+    const token = getAuthToken();
+    const cached = getCachedUser<User>();
+    return !(token && cached);
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function restoreSession() {
+      try {
+        // Verify/refresh session via persisted token and/or persistent HttpOnly cookie
+        const res = await apiRequest<{ success: boolean; token?: string; user: User }>('/api/auth/me');
+        if (!cancelled && res.user) {
+          if (res.token) setAuthToken(res.token);
+          setCachedUser(res.user);
+          setUser(res.user);
+          return;
+        }
+      } catch (err) {
+        // Only clear session if the server explicitly rejects credentials with 401;
+        // offline/5xx network hiccups never sign the user out.
+        if (!(err instanceof ApiError && err.status === 401)) {
+          return;
+        }
+      }
+
+      // If user signed in with Google previously, silently refresh backend session via Firebase
+      try {
+        const idToken = await getActiveFirebaseGoogleIdToken();
+        if (idToken && !cancelled) {
+          const res = await apiRequest<{ success: boolean; token: string; user: User }>(
+            '/api/auth/google',
+            {
+              method: 'POST',
+              body: JSON.stringify({ idToken }),
+            }
+          );
+          if (!cancelled && res.user) {
+            setAuthToken(res.token);
+            setCachedUser(res.user);
+            setUser(res.user);
+            return;
+          }
+        }
+      } catch {
+        // Fall through to clear invalid 401 session below
+      }
+
+      if (!cancelled) {
+        setAuthToken(null);
+        setCachedUser(null);
+        setUser(null);
+      }
+    }
+
+    void restoreSession().finally(() => {
+      if (!cancelled) {
+        setRestoring(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const login = useCallback(async (email: string, password: string) => {
     const res = await apiRequest<{ success: boolean; token: string; user: User }>('/api/auth/login', {
@@ -46,6 +122,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       body: JSON.stringify({ email, password }),
     });
     setAuthToken(res.token);
+    setCachedUser(res.user);
     setUser(res.user);
   }, []);
 
@@ -67,6 +144,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       body: JSON.stringify({ idToken }),
     });
     setAuthToken(res.token);
+    setCachedUser(res.user);
     setUser(res.user);
     return { isNewUser: Boolean(res.isNewUser) };
   }, []);
@@ -78,6 +156,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         body: JSON.stringify({ name, email, phone, password }),
       });
       setAuthToken(res.token);
+      setCachedUser(res.user);
       setUser(res.user);
     },
     []
@@ -116,9 +195,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
-    setAuthToken(null);
-    setUser(null);
-    void signOutFromFirebase();
+    void unregisterCurrentDevicePushToken().finally(() => {
+      setAuthToken(null);
+      setCachedUser(null);
+      setUser(null);
+      void apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
+      void signOutFromFirebase();
+    });
   }, []);
 
   const updateProfile = useCallback(async (payload: ProfileUpdatePayload) => {
@@ -126,6 +209,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
+    setCachedUser(res.user);
     setUser(res.user);
     return res.user;
   }, []);
@@ -142,6 +226,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAuthToken(res.token);
     }
     if (res.user) {
+      setCachedUser(res.user);
       setUser(res.user);
     }
   }, []);
@@ -150,6 +235,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     <AuthContext.Provider
       value={{
         user,
+        restoring,
         login,
         loginWithGoogle,
         register,
